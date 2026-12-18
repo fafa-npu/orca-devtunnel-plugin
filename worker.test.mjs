@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { controller, localOffer, payload, tunnelHost } from './worker.mjs'
+import { connectPayload, controller, localOffer, payload, tunnelHost } from './worker.mjs'
 
 const host = 'sample-6768.use.devtunnels.ms'
 const clientId = '00000000-0000-4000-8000-000000000001'
@@ -22,6 +22,67 @@ const result = (p = mobile) => ({
   pairingUrl: `orca://pair?code=${Buffer.from(JSON.stringify(p)).toString('base64url')}`
 })
 
+const token = (extra = {}) => {
+  const body = { tunnelId: 'sample', clusterId: 'use', scp: 'connect', exp: 4102444800, ...extra }
+  return `fake.${Buffer.from(JSON.stringify(body)).toString('base64url')}.${'a'.repeat(342)}`
+}
+
+test('one click only mints connect for the private process and refuses wider or stale credentials', async () => {
+  const offer = localOffer(result())
+  for (const extra of [
+    { scp: 'connect manage' },
+    { tunnelId: 'other' },
+    { clusterId: undefined },
+    { tunnelPorts: [6768, 7000] },
+    { exp: 0 }
+  ]) {
+    assert.throws(() => connectPayload(offer, host, token(extra)))
+  }
+  let loggedIn = false
+  let starts = 0
+  let refused = false
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      starts++
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() {
+          this.emit('close')
+          return true
+        }
+      })
+      queueMicrotask(() => child.stdout.emit('data', `Hosting port 6768 at https://${host}/\r\n`))
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') {
+        return loggedIn ? 'signed in' : 'not logged in'
+      }
+      assert.deepEqual(args, ['token', 'sample.use', '--scopes', 'connect'])
+      if (refused) {
+        throw new Error('private CLI output')
+      }
+      return token()
+    }
+  )
+  assert.equal((await tunnel.connect()).login, true)
+  assert.equal(starts, 0)
+  loggedIn = true
+  for (let n = 0; n < 2; n++) {
+    const code = await tunnel.connect()
+    assert.equal(code.bits.length, code.size ** 2)
+    assert.deepEqual(Object.keys(code).sort(), ['bits', 'host', 'size'])
+  }
+  assert.equal(starts, 1)
+  tunnel.stop()
+  refused = true
+  const denied = await tunnel.connect()
+  assert.ok(denied.error && !denied.error.includes('private CLI output'))
+  assert.equal(tunnel.status().active, false)
+})
+
 test('both scan paths pin only the same port, key and device', () => {
   const offer = localOffer(result())
   const expected = { ...mobile, endpoint: `wss://${host}` }
@@ -36,17 +97,20 @@ test('both scan paths pin only the same port, key and device', () => {
     clientId,
     tenantId
   })
-  for (const p of [{ relay: {} }, { scope: 'runtime' }, { endpoint: 'ws://example.org:6768' }])
+  for (const p of [{ relay: {} }, { scope: 'runtime' }, { endpoint: 'ws://example.org:6768' }]) {
     assert.throws(() => localOffer(result({ ...mobile, ...p })))
+  }
   for (const invalid of [
     'common',
     '',
-    clientId + '/authorize',
+    `${clientId}/authorize`,
     '00000000-0000-0000-0000-000000000000'
-  ])
+  ]) {
     assert.throws(() => payload(offer, host, { clientId, tenantId: invalid }))
-  for (const suffix of ['.example', '@example', '/secret', '?x', '#x', ':80'])
+  }
+  for (const suffix of ['.example', '@example', '/secret', '?x', '#x', ':80']) {
     assert.equal(tunnelHost(`https://${host}${suffix}`, '6768'), null)
+  }
   assert.equal(tunnelHost(`https://${host}`, '6769'), null)
 })
 

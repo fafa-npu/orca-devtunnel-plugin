@@ -56,15 +56,26 @@
     }
   </style>
   <h2>本机 · Microsoft Dev Tunnel</h2>
+  <strong id="computer"></strong>
   <div id="state" role="status">读取状态…</div>
   <strong id="host"></strong>
   <p>
     启动将请求本机手机配对，原版 Orca
     可能同时开放局域网监听。仅在已获许可的网络使用。停止后临时地址可能失效。
   </p>
-  <button id="start" disabled>启动私有隧道</button>
+  <button id="connect" disabled>连接手机</button>
   <button id="stop" disabled>停止</button>
-  <section>
+  <div role="alert" id="error"></div>
+  <button id="login" hidden>登录微软并继续</button>
+  <p>在自己的 iPhone 上扫码。已配对时在原电脑页点「扫码恢复」。第 6 版及更早需升级或用旧模式。</p>
+  <section id="display" hidden>
+    <p>此码授予本机访问权限。请勿分享或截图。60 秒后隐藏，不代表口令失效或撤销配对。</p>
+    <canvas id="qr" hidden></canvas>
+    <button id="hide" hidden>立即隐藏</button>
+  </section>
+  <details>
+    <summary>旧模式 · 普通码或 Entra 配置码</summary>
+    <button id="start" disabled>启动私有隧道</button>
     <h2>新版 iOS · 自有 Entra 应用</h2>
     <p>
       仅填已批准的公共客户端。回调 orca-devtunnel://auth，需 Dev Tunnels 委托访问与
@@ -78,13 +89,7 @@
       connect 口令。
     </p>
     <button id="manual" disabled>生成普通配对码</button>
-  </section>
-  <section>
-    <div role="alert" id="error"></div>
-    <p>配对码授予本机访问权限。请勿分享或截图。60 秒后隐藏，不等于撤销。</p>
-    <canvas id="qr" hidden></canvas>
-    <button id="hide" hidden>立即隐藏</button>
-  </section>
+  </details>
   <script>
     const el = (id) => document.getElementById(id)
     let timer,
@@ -93,6 +98,7 @@
     function clearCode() {
       clearTimeout(timer)
       el('qr').width = 0
+      el('display').hidden = true
       el('qr').hidden = el('hide').hidden = true
     }
     function show({ size, bits, host }) {
@@ -108,15 +114,18 @@
           ctx.fillRect((4 + (i % size)) * 6, (4 + Math.floor(i / size)) * 6, 6, 6)
       }
       canvas.hidden = el('hide').hidden = false
+      el('display').hidden = false
       timer = setTimeout(clearCode, 60000)
     }
     async function refresh() {
       const before = generation
       try {
-        const { active, state, host } = await orca.plugin.request('status', {})
+        const { active, state, host, computer } = await orca.plugin.request('status', {})
         if (before !== generation) return
         if (!host || host !== el('host').textContent) clearCode()
         el('state').textContent = state
+        el('computer').textContent = computer
+        el('connect').disabled = busy
         el('host').textContent = host || ''
         el('start').disabled = busy || active
         el('stop').disabled = busy || !active
@@ -132,11 +141,20 @@
       const id = ++generation
       clearCode()
       el('error').textContent = ''
+      el('login').hidden = true
+      el('connect').disabled = true
       try {
-        const result = await orca.plugin.request(name, input)
+        let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
         if (id !== generation) return
+        if (name === 'login' && result.signedIn)
+          result = await orca.plugin.request('connect', {}, { timeoutMs: 110000 })
+        if (id !== generation) return
+        el('login').hidden = !result.login
         if (result.error) el('error').textContent = result.error
-        else if (name === 'code') show(result)
+        else if (result.bits) {
+          await refresh()
+          if (id === generation && !document.hidden) show(result)
+        }
       } catch {
         el('error').textContent = '操作失败，请检查隧道状态'
       } finally {
@@ -145,6 +163,8 @@
       }
     }
     el('start').onclick = () => run('start', {})
+    el('connect').onclick = () => run('connect', {})
+    el('login').onclick = () => run('login', {})
     el('stop').onclick = () => run('stop', {})
     el('configured').onclick = () =>
       run('code', { clientId: el('client').value.trim(), tenantId: el('tenant').value.trim() })
