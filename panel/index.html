@@ -1,0 +1,166 @@
+<!doctype html>
+<html lang="zh-CN">
+  <meta charset="utf-8" />
+  <style>
+    body {
+      margin: 0;
+      padding: 12px;
+      font:
+        13px/1.55 system-ui,
+        sans-serif;
+      color: var(--orca-foreground);
+      background: var(--orca-background);
+      overflow-wrap: anywhere;
+    }
+    h2 {
+      font: inherit;
+      font-weight: 600;
+      margin: 0 0 8px;
+    }
+    section {
+      border-top: 1px solid var(--orca-border);
+      margin-top: 14px;
+      padding-top: 12px;
+    }
+    p {
+      color: var(--orca-muted-foreground);
+      margin: 6px 0 10px;
+    }
+    input,
+    button {
+      box-sizing: border-box;
+      font: inherit;
+      color: inherit;
+      border: 1px solid var(--orca-border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      background: var(--orca-secondary);
+    }
+    input {
+      display: block;
+      width: 100%;
+      margin: 3px 0 8px;
+      background: var(--orca-background);
+    }
+    button {
+      cursor: pointer;
+      margin: 2px 0;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+    canvas {
+      width: 100%;
+      image-rendering: pixelated;
+    }
+  </style>
+  <h2>本机 · Microsoft Dev Tunnel</h2>
+  <div id="state" role="status">读取状态…</div>
+  <strong id="host"></strong>
+  <p>
+    启动将请求本机手机配对，原版 Orca
+    可能同时开放局域网监听。仅在已获许可的网络使用。停止后临时地址可能失效。
+  </p>
+  <button id="start" disabled>启动私有隧道</button>
+  <button id="stop" disabled>停止</button>
+  <section>
+    <h2>新版 iOS · 自有 Entra 应用</h2>
+    <p>
+      仅填已批准的公共客户端。回调 orca-devtunnel://auth，需 Dev Tunnels 委托访问与
+      offline_access。不要输入密码或密钥。
+    </p>
+    <label>应用程序 (Client) ID<input autocomplete="off" id="client" maxlength="36" /></label>
+    <label>目录 (Tenant) ID<input autocomplete="off" id="tenant" maxlength="36" /></label>
+    <button id="configured" disabled>生成配置配对码</button>
+    <p>
+      TestFlight 1.0.0 (3) 不识别配置码。先清除旧隧道覆盖，再扫下面的普通码，按提示手动登录或粘贴
+      connect 口令。
+    </p>
+    <button id="manual" disabled>生成普通配对码</button>
+  </section>
+  <section>
+    <div role="alert" id="error"></div>
+    <p>配对码授予本机访问权限。请勿分享或截图。60 秒后隐藏，不等于撤销。</p>
+    <canvas id="qr" hidden></canvas>
+    <button id="hide" hidden>立即隐藏</button>
+  </section>
+  <script>
+    const el = (id) => document.getElementById(id)
+    let timer,
+      busy = false,
+      generation = 0
+    function clearCode() {
+      clearTimeout(timer)
+      el('qr').width = 0
+      el('qr').hidden = el('hide').hidden = true
+    }
+    function show({ size, bits, host }) {
+      if (host !== el('host').textContent) throw Error()
+      const canvas = el('qr')
+      canvas.width = canvas.height = (size + 8) * 6
+      const ctx = canvas.getContext('2d')
+      ctx.fillStyle = 'white'
+      ctx.fillRect(0, 0, canvas.width, canvas.height)
+      ctx.fillStyle = 'black'
+      for (let i = 0; i < bits.length; i++) {
+        if (bits[i] === '1')
+          ctx.fillRect((4 + (i % size)) * 6, (4 + Math.floor(i / size)) * 6, 6, 6)
+      }
+      canvas.hidden = el('hide').hidden = false
+      timer = setTimeout(clearCode, 60000)
+    }
+    async function refresh() {
+      const before = generation
+      try {
+        const { active, state, host } = await orca.plugin.request('status', {})
+        if (before !== generation) return
+        if (!host || host !== el('host').textContent) clearCode()
+        el('state').textContent = state
+        el('host').textContent = host || ''
+        el('start').disabled = busy || active
+        el('stop').disabled = busy || !active
+        el('manual').disabled = el('configured').disabled = busy || !host
+      } catch {
+        clearCode()
+        el('state').textContent = '无法读取插件状态，请检查插件进程'
+      }
+    }
+    async function run(name, input) {
+      if (busy) return
+      busy = true
+      const id = ++generation
+      clearCode()
+      el('error').textContent = ''
+      try {
+        const result = await orca.plugin.request(name, input)
+        if (id !== generation) return
+        if (result.error) el('error').textContent = result.error
+        else if (name === 'code') show(result)
+      } catch {
+        el('error').textContent = '操作失败，请检查隧道状态'
+      } finally {
+        busy = false
+        await refresh()
+      }
+    }
+    el('start').onclick = () => run('start', {})
+    el('stop').onclick = () => run('stop', {})
+    el('configured').onclick = () =>
+      run('code', { clientId: el('client').value.trim(), tenantId: el('tenant').value.trim() })
+    el('manual').onclick = () => run('code', null)
+    el('hide').onclick = clearCode
+    document.addEventListener('input', () => {
+      generation++
+      clearCode()
+    })
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        generation++
+        clearCode()
+      }
+    })
+    refresh()
+    setInterval(refresh, 3000)
+  </script>
+</html>

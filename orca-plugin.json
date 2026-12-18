@@ -1,0 +1,32 @@
+{
+  "manifestVersion": 2,
+  "id": "ms-dev-tunnel",
+  "name": "MS Dev Tunnel",
+  "version": "0.1.0",
+  "description": "Windows 本机私有 Dev Tunnel 与离线 Orca 手机配对",
+  "engines": {
+    "orca": ">=1.4.306"
+  },
+  "execution": "trusted-worker",
+  "main": "worker.mjs",
+  "pluginApi": 1,
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "tunnel",
+        "text": "Dev Tunnel",
+        "icon": "plug",
+        "tooltip": "在 MS Dev Tunnel 侧栏查看和停止本机隧道"
+      }
+    ],
+    "panels": [
+      {
+        "id": "ms-dev-tunnel",
+        "title": "MS Dev Tunnel",
+        "icon": "plug",
+        "entry": "panel/index.html"
+      }
+    ]
+  },
+  "capabilities": []
+}

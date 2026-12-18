@@ -1,0 +1,9 @@
+{
+  "name": "ms-dev-tunnel",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test worker.test.mjs",
+    "check:changed": "node --test worker.test.mjs && orca plugin check . --json && orca plugin validate . --json"
+  }
+}
