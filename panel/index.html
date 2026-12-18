@@ -3,8 +3,9 @@
   <meta charset="utf-8" />
   <style>
     body {
+      --gutter: 12px;
       margin: 0;
-      padding: 12px;
+      padding: var(--gutter);
       font:
         13px/1.55 system-ui,
         sans-serif;
@@ -50,15 +51,18 @@
       opacity: 0.55;
       cursor: default;
     }
-    canvas {
-      width: 100%;
+    #frame {
+      margin-inline: calc(-1 * var(--gutter));
+    }
+    canvas:not([hidden]) {
+      display: block;
+      margin-inline: auto;
       image-rendering: pixelated;
     }
   </style>
   <h2>本机 · Microsoft Dev Tunnel</h2>
   <strong id="computer"></strong>
   <div id="state" role="status">读取状态…</div>
-  <strong id="host"></strong>
   <p>
     启动将请求本机手机配对，原版 Orca
     可能同时开放局域网监听。仅在已获许可的网络使用。停止后临时地址可能失效。
@@ -67,10 +71,12 @@
   <button id="stop" disabled>停止</button>
   <div role="alert" id="error"></div>
   <button id="login" hidden>登录微软并继续</button>
+  <p id="notice" hidden>当前未显示二维码。点「连接手机」重新出码，旧模式请重新生成对应的码。</p>
   <p>在自己的 iPhone 上扫码。已配对时在原电脑页点「扫码恢复」。第 6 版及更早需升级或用旧模式。</p>
   <section id="display" hidden>
+    <strong id="owner"></strong>
     <p>此码授予本机访问权限。请勿分享或截图。60 秒后隐藏，不代表口令失效或撤销配对。</p>
-    <canvas id="qr" hidden></canvas>
+    <div id="frame"><canvas id="qr" hidden></canvas></div>
     <button id="hide" hidden>立即隐藏</button>
   </section>
   <details>
@@ -94,69 +100,132 @@
     const el = (id) => document.getElementById(id)
     let timer,
       busy = false,
-      generation = 0
+      generation = 0,
+      poll = 0,
+      refreshing = false,
+      sessionId = null
     function clearCode() {
       clearTimeout(timer)
       el('qr').width = 0
+      el('qr').style.removeProperty('width')
       el('display').hidden = true
       el('qr').hidden = el('hide').hidden = true
     }
-    function show({ size, bits, host }) {
-      if (host !== el('host').textContent) throw Error()
+    function hide() {
+      clearCode()
+      el('notice').hidden = false
+      el('connect').scrollIntoView({ block: 'nearest' })
+    }
+    function fitCode() {
       const canvas = el('qr')
-      canvas.width = canvas.height = (size + 8) * 6
+      if (document.hidden || canvas.hidden || !canvas.width) return
+      const dpr = window.devicePixelRatio
+      const available = Math.floor(
+        Math.min(el('frame').getBoundingClientRect().width, window.innerHeight) * dpr
+      )
+      const scale = Math.floor(available / canvas.width)
+      // Below two physical pixels per module, use the entire viewport rather than shrink to one.
+      const pixels = scale >= 2 ? scale * canvas.width : available
+      canvas.style.width = `${pixels / dpr}px`
+      canvas.scrollIntoView({ block: 'center' })
+    }
+    function watchScale() {
+      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener(
+        'change',
+        () => {
+          watchScale()
+          fitCode()
+        },
+        { once: true }
+      )
+    }
+    watchScale()
+    window.addEventListener('resize', fitCode)
+    new ResizeObserver(fitCode).observe(el('frame'))
+    function show({ size, bits }) {
+      const canvas = el('qr')
+      canvas.width = canvas.height = size + 8
       const ctx = canvas.getContext('2d')
       ctx.fillStyle = 'white'
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.fillStyle = 'black'
       for (let i = 0; i < bits.length; i++) {
-        if (bits[i] === '1')
-          ctx.fillRect((4 + (i % size)) * 6, (4 + Math.floor(i / size)) * 6, 6, 6)
+        if (bits[i] === '1') ctx.fillRect(4 + (i % size), 4 + Math.floor(i / size), 1, 1)
       }
       canvas.hidden = el('hide').hidden = false
+      el('owner').textContent = el('computer').textContent
+      el('notice').hidden = true
       el('display').hidden = false
-      timer = setTimeout(clearCode, 60000)
+      fitCode()
+      timer = setTimeout(hide, 60000)
     }
     async function refresh() {
-      const before = generation
+      const ticket = ++poll
+      refreshing = true
       try {
-        const { active, state, host, computer } = await orca.plugin.request('status', {})
-        if (before !== generation) return
-        if (!host || host !== el('host').textContent) clearCode()
-        el('state').textContent = state
+        const result = await orca.plugin.request('status', {})
+        if (ticket !== poll) return
+        const { active, state, computer, login } = result
+        if (!result.sessionId || result.sessionId !== sessionId) clearCode()
+        sessionId = result.sessionId
+        if (el('state').textContent !== state) el('state').textContent = state
         el('computer').textContent = computer
-        el('connect').disabled = busy
-        el('host').textContent = host || ''
-        el('start').disabled = busy || active
-        el('stop').disabled = busy || !active
-        el('manual').disabled = el('configured').disabled = busy || !host
+        const pending = busy || result.busy
+        el('login').hidden = pending || !login
+        el('connect').disabled = pending
+        el('start').disabled = pending || active
+        el('stop').disabled = pending || !active
+        el('manual').disabled = el('configured').disabled = pending || !sessionId
+        el('notice').hidden = pending || !sessionId || !el('display').hidden
+        return result
       } catch {
+        if (ticket !== poll) return
         clearCode()
+        sessionId = null
         el('state').textContent = '无法读取插件状态，请检查插件进程'
+      } finally {
+        if (ticket === poll) refreshing = false
       }
     }
     async function run(name, input) {
       if (busy) return
       busy = true
       const id = ++generation
+      poll++
+      refreshing = false
       clearCode()
+      el('notice').hidden = true
       el('error').textContent = ''
       el('login').hidden = true
       el('connect').disabled = true
+      el('state').textContent = {
+        connect: '正在检查 CLI 和登录状态',
+        login: '正在等待微软登录',
+        stop: '正在停止',
+        start: '正在读取本机配对',
+        code: '正在生成配对码'
+      }[name]
+      el('state').scrollIntoView({ block: 'nearest' })
       try {
         let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
-        if (id !== generation) return
-        if (name === 'login' && result.signedIn)
+        if (id !== generation || document.hidden) return
+        if (name === 'login' && result.signedIn) {
+          el('state').textContent = '正在检查 CLI 和登录状态'
           result = await orca.plugin.request('connect', {}, { timeoutMs: 110000 })
-        if (id !== generation) return
-        el('login').hidden = !result.login
-        if (result.error) el('error').textContent = result.error
-        else if (result.bits) {
-          await refresh()
-          if (id === generation && !document.hidden) show(result)
+        }
+        if (id !== generation || document.hidden) return
+        if (result.bits) {
+          const current = await refresh()
+          if (
+            id === generation &&
+            !document.hidden &&
+            current?.sessionId &&
+            current.sessionId === result.sessionId
+          )
+            show(result)
         }
       } catch {
-        el('error').textContent = '操作失败，请检查隧道状态'
+        if (id === generation) el('error').textContent = '面板请求失败，请检查上方进程状态。'
       } finally {
         busy = false
         await refresh()
@@ -169,7 +238,7 @@
     el('configured').onclick = () =>
       run('code', { clientId: el('client').value.trim(), tenantId: el('tenant').value.trim() })
     el('manual').onclick = () => run('code', null)
-    el('hide').onclick = clearCode
+    el('hide').onclick = hide
     document.addEventListener('input', () => {
       generation++
       clearCode()
@@ -178,9 +247,13 @@
       if (document.hidden) {
         generation++
         clearCode()
+      } else {
+        refresh()
       }
     })
     refresh()
-    setInterval(refresh, 3000)
+    setInterval(() => {
+      if (!document.hidden && !refreshing) refresh()
+    }, 1000)
   </script>
 </html>

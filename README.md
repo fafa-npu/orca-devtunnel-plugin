@@ -1,4 +1,4 @@
-# MS Dev Tunnel · Windows 0.2.0
+# MS Dev Tunnel · Windows 0.2.1
 
 在原版 Orca 的右侧栏启动或复用插件自己启动的临时 Microsoft 私有 Dev Tunnel，调用官方 CLI 取得仅用于该隧道的 `connect` 口令，在本机离线合成手机连接码。无需修改桌面程序、安装 npm 包、填写 Entra ID 或复制口令。插件不注册应用，不请求匿名访问或 Orca Relay。它无法禁用原版 Orca 自身的其他服务或保证整台电脑没有 Relay 流量。
 
@@ -19,17 +19,19 @@
    orca plugin update fafa-npu.ms-dev-tunnel --environment local --json
    ```
 
-3. 首次预期 `approval_required`，并非安装成功。检查来源、提交、指纹与权限，确认后自己执行 Orca 返回的审批命令。同源且未增加权限的更新通常保留批准。用 `orca plugin list --environment local --json` 核对 `fafa-npu.ms-dev-tunnel` 的版本为 `0.2.0`。固定提交不会自动前移，本地文件夹安装也不跟踪 GitHub。若插件系统关闭，在设置 → Plugins 手动开启。打开右侧栏 **MS Dev Tunnel**。
+3. 首次预期 `approval_required`，并非安装成功。检查来源、提交、指纹与权限，确认后自己执行 Orca 返回的审批命令。同源且未增加权限的更新通常保留批准。用 `orca plugin list --environment local --json` 核对 `fafa-npu.ms-dev-tunnel` 的版本为 `0.2.1`。固定提交不会自动前移，本地文件夹安装也不跟踪 GitHub。若插件系统关闭，在设置 → Plugins 手动开启。打开右侧栏 **MS Dev Tunnel**。
 
 **权限**：`trusted-worker` 是具有当前 Windows 用户权限的独立 Node 进程，不是沙盒。没有额外 Orca API 能力（`capabilities: []`）。连接、启动或出码时调用 `orca pair --mobile --address 127.0.0.1 --environment local --json` 取得或创建手机配对并读取真实端口。**原版 Orca 可能因此将监听扩展到局域网**，指定回环地址只控制配对地址；停止隧道不恢复监听。请先核对防火墙和公司策略。插件调用 `devtunnel host -p <端口> --protocol http`，不接管其他进程的隧道。
 
 ## 使用
 
-1. 打开侧栏点 **连接手机**。已登录时无需其他操作。若无法确认登录，点 **登录微软并继续**，在官方 CLI 打开的浏览器完成登录和必要批准。若被拒绝请停止，联系管理员，不要改用匿名访问。获得许可后可重新点 **连接手机**。
-2. 使用配套新版 iOS 的扫码入口，允许相机访问，扫描一次，核对电脑名和完整隧道地址后点 **连接**。已有 SSO 配置和旧地址覆盖不参与此次扫码。只扫自己的电脑，不要截图、分享或上传。**60 秒隐藏仅清屏，不使口令失效或撤销配对**。再次点 **连接手机** 可重新出码。
+1. 打开侧栏点 **连接手机**，在电脑名下方查看进度。已登录时无需其他操作。只有 CLI 明确提示未登录才点 **登录微软并继续**，在官方 CLI 打开的浏览器完成登录和必要批准。若被拒绝请停止，联系管理员，不要改用匿名访问。登录时若切走面板，回来后请按提示点 **连接手机** 重新出码。
+2. 码在同一面板内、旧模式上方，不弹窗。iPhone 首次从 **动态 → 连接你的电脑 → 扫描二维码** 进入，允许相机访问，扫描一次，核对电脑名和手机上的完整隧道地址后点 **连接**。已有 SSO 配置和旧地址覆盖不参与此次扫码。只扫自己的电脑，不要截图、分享或上传。**60 秒隐藏仅清屏，不使口令失效或撤销配对**。隐藏或重开侧栏不会自动显示旧码，点 **连接手机** 重新出码。
 3. 短暂离线请等待自动恢复。需要更新口令或隧道地址时，在原电脑重新点 **连接手机**，在手机原电脑页点 **扫码恢复**，也可从电脑菜单的 **更新隧道访问权限** 进入。核对后确认。手机使用原电脑公钥和原设备身份验证，不以名称为准，不重新创建会话。电脑不在身边请等待；原配对被撤销或电脑密钥已更换时不能用此方式恢复。
 
 关闭侧栏不停止隧道。离开前点 **停止**，确认进程已退出；若崩溃，请检查任务管理器。必要时在原版 Orca 撤销已配对设备或未使用的配对链接。
+
+二维码会随侧栏大小和显示缩放自动调整，保留四周白边。如果码很密、手机难以识别，请拉宽侧栏并留出足够高度。调整大小不会更换配对码或延长显示时间。
 
 ### 旧模式
 
@@ -41,4 +43,6 @@
 
 ## 排查与验证范围
 
-45 秒未识别地址会尝试停止。检查 CLI 登录、PATH、网络和本机配对；502/503 请检查 PC 与转发端口。插件按[官方 CLI 契约](https://learn.microsoft.com/azure/developer/dev-tunnels/cli-commands)调用 `devtunnel user show` 和 `devtunnel token <隧道ID>.<区域> --scopes connect`，只接受单个 JWT，校验权限、有效期、隧道、区域及可选端口。输出无法核对或超出二维码容量时停止出码，不退回其他授权方式。`node --test worker.test.mjs` 可运行模拟测试。未在 Windows 真实账号、隧道或 iPhone 上联调。`qr.mjs` 是 qrcode 1.5.4 的 core/qrcode.js 与 dijkstrajs 1.0.3 的 esbuild 离线包，见随附许可证。
+`devtunnel host` 需要持续运行，非主动退出即使退出码是 0 也无法继续转发。45 秒未识别地址会尝试停止。面板保留失败阶段、退出码或信号及可识别的固定提示，不自动重启。状态持续显示不等于多次启动。未知原因不能推断为登录或网络问题；反馈时只提供阶段、退出码或信号和 CLI 版本，不发截图、命令输出、地址或口令。502/503 请检查 PC 与转发端口。
+
+插件按[官方 CLI 契约](https://learn.microsoft.com/azure/developer/dev-tunnels/cli-commands)调用 `devtunnel user show` 和 `devtunnel token <隧道ID>.<区域> --scopes connect`，只接受单个 JWT，校验权限、有效期、隧道、区域及可选端口。输出无法核对或超出二维码容量时停止出码，不退回其他授权方式。`node --test worker.test.mjs` 可运行模拟测试。未在 Windows 真实账号、隧道或 iPhone 上联调。`qr.mjs` 是 qrcode 1.5.4 的 core/qrcode.js 与 dijkstrajs 1.0.3 的 esbuild 离线包，见随附许可证。

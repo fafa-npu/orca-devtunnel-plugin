@@ -1,8 +1,9 @@
 import { execFile, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, delimiter } from 'node:path'
-import { hostname } from 'node:os'
+import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
 
 const guid =
@@ -135,6 +136,31 @@ export function payload(offer, host, config) {
   return `orca-devtunnel:v1:${JSON.stringify({ mobile, clientId, tenantId })}`
 }
 
+const signIn = 'CLI 明确提示未登录，请点「登录微软并继续」。'
+function diagnostic(text) {
+  const line = stripVTControlCharacters(text)
+  if (/\b(?:access denied|forbidden|blocked by policy)\b/i.test(line)) {
+    return '访问被拒绝，请停止并联系管理员。'
+  }
+  if (/\bnot (?:logged|signed) in\b|\bplease (?:log|sign) in\b/i.test(line)) {
+    return signIn
+  }
+  if (/\b(?:unrecognized (?:command|option|argument)|unknown option)\b/i.test(line)) {
+    return 'CLI 不识别参数，请核对官方 Dev Tunnels CLI 版本。'
+  }
+  if (/\b(?:address already in use|EADDRINUSE)\b/i.test(line)) {
+    return '地址已被占用，请检查是否有重复的转发进程。'
+  }
+  return null
+}
+
+function exitReason(code, signal) {
+  if (Number.isInteger(code)) {
+    return `退出码 ${code}`
+  }
+  return Object.hasOwn(constants.signals, signal) ? `信号 ${signal}` : '退出状态未知'
+}
+
 export function controller(
   read = readLocal,
   launch = (port) =>
@@ -147,11 +173,25 @@ export function controller(
   let state = '已停止'
   let running
   let epoch = 0
-  const status = () => ({ state, host: running?.host ?? null, active: !!running, computer })
-  function stop() {
-    epoch++
+  let failure
+  let busy = false
+  const status = () => ({
+    state: failure ?? state,
+    login: failure?.includes(signIn) ?? false,
+    busy: busy || !!running?.stopping || !!running?.exited,
+    sessionId: running?.host ? running.id : null,
+    active: !!running,
+    computer
+  })
+  function fail(message) {
+    failure ??= message
+  }
+  function stop(cancel = true) {
+    if (cancel) {
+      epoch++
+    }
     const session = running
-    if (!session) {
+    if (!session || session.stopping || session.exited) {
       return status()
     }
     clearTimeout(session.timer)
@@ -161,11 +201,12 @@ export function controller(
     if (session.child) {
       state = '正在停止'
       try {
-        if (!session.child.kill()) {
-          state = '停止失败，请检查任务管理器'
+        if (!session.child.kill() && running === session) {
+          throw new Error('Stop failed')
         }
       } catch {
-        state = '停止失败，请检查任务管理器'
+        session.stopping = false
+        failure = `${failure ?? ''}停止失败，请检查任务管理器。`
       }
     } else {
       running = undefined
@@ -173,11 +214,11 @@ export function controller(
     }
     return status()
   }
-  async function start() {
+  async function startHost() {
     if (running) {
       return status()
     }
-    const session = {}
+    const session = { id: randomUUID(), phase: '取得地址前' }
     session.started = new Promise((resolve) => {
       session.ready = resolve
     })
@@ -191,53 +232,102 @@ export function controller(
       session.port = port
       state = '正在启动私有隧道'
       const child = (session.child = launch(port))
-      child.on('error', () => {
-        if (running !== session) {
+      child.on('error', (error) => {
+        if (running !== session || session.stopping || session.exited) {
           return
         }
+        clearTimeout(session.timer)
+        session.host = null
         session.ready()
-        state = 'CLI 出错，请检查 PATH、登录和运行进程'
+        fail(
+          `devtunnel host ${session.phase}进程错误：${error.code === 'ENOENT' ? '找不到 CLI，请检查 PATH。' : '原因未知，请检查 CLI 是否可运行。'}`
+        )
         if (!child.pid) {
           running = undefined
+        } else {
+          stop()
         }
       })
-      child.once('close', () => {
-        session.ready()
+      const flush = []
+      function exited(code, signal) {
+        if (running !== session || session.exited) {
+          return
+        }
         clearTimeout(session.timer)
+        session.exited = exitReason(code, signal)
+        session.host = null
+        if (!session.stopping && !failure) {
+          state = `devtunnel host 在${session.phase}退出（${session.exited}），正在读取诊断。`
+          session.closed = new Promise((resolve) => {
+            session.finish = resolve
+          })
+        }
+      }
+      child.once('exit', exited)
+      child.once('close', (code, signal) => {
         if (running !== session) {
           return
         }
+        exited(code, signal)
+        for (const finish of flush) {
+          finish()
+        }
+        session.ready()
+        session.finish?.()
         running = undefined
-        state = session.timeout
-          ? '未检测到隧道地址，请检查 CLI 和登录'
-          : session.stopping
-            ? '已停止'
-            : 'CLI 已退出，请检查登录及网络'
+        if (session.stopping) {
+          state = '已停止'
+        } else {
+          fail(
+            `devtunnel host 在${session.phase}退出（${session.exited}）。${session.reason ?? '原因未知，请核对官方 CLI 版本；若反复退出，请报告阶段和退出状态。'}`
+          )
+        }
       })
+      const tails = []
       session.timer = setTimeout(() => {
         if (running === session && !session.host) {
-          session.timeout = true
+          for (const reason of tails) {
+            session.reason ??= reason()
+          }
+          fail(
+            `devtunnel host 取得地址前超时（45 秒）。${session.reason ?? '未识别到匹配端口的地址，请核对 CLI 版本及转发端口。'}`
+          )
           stop()
         }
       }, 45000)
       for (const stream of [child.stdout, child.stderr]) {
         let tail = ''
+        tails.push(() => diagnostic(tail))
+        function consume(line) {
+          session.reason ??= diagnostic(line)
+          if (session.host || session.exited) {
+            return
+          }
+          const host = tunnelHost(line, port)
+          if (host) {
+            clearTimeout(session.timer)
+            session.host = host
+            session.phase = '取得地址后'
+            session.ready()
+            state = '私有隧道运行中（未探测外网）'
+          }
+        }
+        function finish() {
+          if (tail && running === session && !session.stopping) {
+            consume(tail)
+          }
+          tail = ''
+        }
+        flush.push(finish)
+        stream.once('end', finish)
         stream.on('data', (chunk) => {
-          if (session.stopping || session.host || running !== session) {
+          if (session.stopping || running !== session) {
             return
           }
           const lines = (tail + chunk.toString()).split(/[\r\n]/)
           tail = lines.pop().slice(-1024)
           for (const line of lines) {
-            const host = tunnelHost(line, port)
-            if (!host) {
-              continue
-            }
-            clearTimeout(session.timer)
-            session.host = host
-            session.ready()
-            state = 'CLI 运行中（未探测外网）'
-            break
+            consume(line)
           }
         })
       }
@@ -245,10 +335,21 @@ export function controller(
       session.ready()
       if (running === session) {
         running = undefined
-        state = '无法启动，请检查 Windows CLI、本机 Orca 和配对端口'
+        fail(
+          session.port
+            ? '无法启动 devtunnel host，请检查官方 CLI 与 PATH。'
+            : '无法读取本机手机配对，请检查 Orca 权限和端口。'
+        )
       }
     }
     return status()
+  }
+  async function start() {
+    if (busy || running) {
+      return status()
+    }
+    failure = undefined
+    return startHost()
   }
   async function code(config) {
     const session = running
@@ -256,6 +357,7 @@ export function controller(
       return { error: '请先启动隧道' }
     }
     try {
+      state = '正在生成配对码'
       const offer = localOffer(await read())
       if (running !== session || !session.host || session.port !== offer.port) {
         return { error: '隧道或端口已变化，请重新启动' }
@@ -263,22 +365,45 @@ export function controller(
       const { size, data } = qr.create(payload(offer, session.host, config), {
         errorCorrectionLevel: 'M'
       }).modules
-      return { size, bits: data.join(''), host: session.host }
+      session.phase = '出码后'
+      state = '私有隧道运行中（未探测外网）'
+      return { size, bits: data.join(''), sessionId: session.id }
     } catch {
       return { error: '检查本机配对及两个 ID（均须为非零 GUID）' }
     }
   }
-  let connecting = false
-  async function connect() {
-    if (connecting) {
+  async function exclusive(action) {
+    if (busy || running?.stopping || running?.exited) {
       return { error: '正在准备连接' }
     }
-    connecting = true
+    busy = true
+    failure = undefined
     const before = epoch
-    let created = false
-    let displayed = false
-    let session
+    const ownsNewHost = action === connect && !running
     try {
+      const result = await action()
+      if (running?.closed) {
+        await running.closed
+      }
+      if (before !== epoch && !failure) {
+        return { error: '已停止' }
+      }
+      if (failure || result.error) {
+        fail(result.error)
+        if (ownsNewHost && running && before === epoch) {
+          stop(false)
+        }
+        return { error: failure, login: failure.includes(signIn) }
+      }
+      return result
+    } finally {
+      busy = false
+    }
+  }
+  async function connect() {
+    const before = epoch
+    try {
+      state = '正在检查 CLI 和登录状态'
       if (run === cli) {
         try {
           executable('devtunnel.exe')
@@ -293,23 +418,24 @@ export function controller(
       }
       try {
         const account = await run(['user', 'show'])
-        if (!account || /not (?:logged|signed) in|please log in/i.test(account)) {
-          throw new Error('Login required')
+        const reason = diagnostic(account)
+        if (reason || !account.trim()) {
+          return { error: reason ?? '登录状态为空，请核对 devtunnel user show。' }
         }
-      } catch {
+      } catch (error) {
         return {
-          login: true,
-          error: '无法确认登录。请登录微软 Dev Tunnels；若组织拒绝，请停止并联系管理员。'
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '无法确认登录状态，原因未知，请在本机核对 devtunnel user show。'
         }
       }
-      if (epoch !== before) {
+      if (epoch !== before || failure || running?.exited) {
         return { error: '已取消' }
       }
-      created = !running
-      if (created) {
-        await start()
+      if (!running) {
+        await startHost()
       }
-      session = running
+      const session = running
       if (!session || session.stopping) {
         return { error: '请检查本机 Orca 手机配对权限和端口。' }
       }
@@ -321,11 +447,22 @@ export function controller(
       const [label, cluster] = host.split('.')
       const id = label.slice(0, -session.port.length - 1)
       let token
+      session.phase = '获取连接口令时'
+      state = '正在获取连接口令'
       try {
         token = await run(['token', `${id}.${cluster}`, '--scopes', 'connect'])
-      } catch {
-        return { error: '未获准取得连接口令。请检查登录和组织授权，获准后重试。' }
+      } catch (error) {
+        return {
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '获取连接口令失败，原因未知，请核对 CLI 版本与授权。'
+        }
       }
+      if (running !== session || !session.host) {
+        return { error: '隧道已停止' }
+      }
+      session.phase = '复核端口时'
+      state = '正在复核本机配对和端口'
       const offer = localOffer(await read())
       if (running !== session || host !== session.host || session.port !== offer.port) {
         return { error: '本机端口或隧道已变化，请停止后重新连接。' }
@@ -338,36 +475,38 @@ export function controller(
       }
       try {
         const { size, data } = qr.create(text, { errorCorrectionLevel: 'L' }).modules
-        displayed = true
-        return { size, bits: data.join(''), host }
+        session.phase = '出码后'
+        state = '私有隧道运行中（未探测外网）'
+        return { size, bits: data.join(''), sessionId: session.id }
       } catch {
         return { error: '连接信息过长，无法安全生成单码。' }
       }
     } catch {
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
-    } finally {
-      if (
-        !displayed &&
-        created &&
-        running === session &&
-        session &&
-        !session.stopping &&
-        epoch === before
-      ) {
-        stop()
-      }
-      connecting = false
     }
   }
   async function login() {
+    state = '正在等待微软登录'
     try {
       await run(['user', 'login'])
+      state = '登录命令已完成，请点「连接手机」重新出码。'
       return { signedIn: true }
-    } catch {
-      return { error: '登录未完成。若组织拒绝，请联系管理员。' }
+    } catch (error) {
+      return {
+        error:
+          diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+          '登录未完成。若组织拒绝，请联系管理员；否则点「连接手机」重新检查。'
+      }
     }
   }
-  return { start, stop, status, code, connect, login }
+  return {
+    start,
+    stop: () => stop(),
+    status,
+    code: (config) => exclusive(() => code(config)),
+    connect: () => exclusive(connect),
+    login: () => exclusive(login)
+  }
 }
 
 const tunnel = controller()

@@ -73,7 +73,7 @@ test('one click only mints connect for the private process and refuses wider or 
   for (let n = 0; n < 2; n++) {
     const code = await tunnel.connect()
     assert.equal(code.bits.length, code.size ** 2)
-    assert.deepEqual(Object.keys(code).sort(), ['bits', 'host', 'size'])
+    assert.deepEqual(Object.keys(code).sort(), ['bits', 'sessionId', 'size'])
   }
   assert.equal(starts, 1)
   tunnel.stop()
@@ -136,7 +136,7 @@ test('start is exclusive, handles split CLI output, returns an offline matrix an
   assert.equal(starts, 1)
   child.stdout.emit('data', 'Connect via browser: https://sample-')
   child.stdout.emit('data', '6768.use.devtunnels.ms, https://invalid.example\r\n')
-  assert.equal(tunnel.status().host, host)
+  assert.ok(tunnel.status().sessionId)
   for (const config of [null, { clientId, tenantId }]) {
     const { bits, size } = await tunnel.code(config)
     assert.ok(size > 21)
@@ -145,4 +145,120 @@ test('start is exclusive, handles split CLI output, returns an offline matrix an
   }
   assert.equal(tunnel.stop().active, false)
   assert.ok((await tunnel.code(null)).error)
+})
+
+function simulated(run = async ([command]) => (command === 'user' ? 'signed in' : token())) {
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      this.emit('close', null, 'SIGTERM')
+      return true
+    }
+  })
+  const tunnel = controller(
+    async () => result(),
+    () => child,
+    run
+  )
+  return { child, tunnel }
+}
+
+test('close before address keeps the first safe diagnostic, including a split final line', async () => {
+  const { child, tunnel } = simulated()
+  await tunnel.start()
+  child.stderr.emit('data', `private@example.invalid ${token()} not log`)
+  child.stderr.emit('data', `ged in https://${host} ${mobile.deviceToken}`)
+  child.emit('close', 0)
+  const status = tunnel.status()
+  assert.match(status.state, /取得地址前.*退出码 0.*未登录/)
+  assert.equal(status.login, true)
+  assert.doesNotMatch(JSON.stringify(status), /example\.invalid|fake\.|devtunnels\.ms|abababab/)
+  assert.deepEqual(tunnel.stop(), status)
+})
+
+test('host exit beats a late token error and does not restart on duplicate requests', async () => {
+  const pending = Promise.withResolvers()
+  const requested = Promise.withResolvers()
+  const { child, tunnel } = simulated(async ([command]) => {
+    if (command === 'user') {
+      return 'signed in'
+    }
+    requested.resolve()
+    return pending.promise
+  })
+  await tunnel.start()
+  child.stdout.emit('data', `https://${host}`)
+  child.stdout.emit('end')
+  const first = tunnel.connect()
+  await requested.promise
+  assert.ok((await tunnel.connect()).error)
+  child.emit('exit', null, 'SIGTERM')
+  pending.reject(new Error('sensitive'))
+  await new Promise((resolve) => setImmediate(resolve))
+  child.stderr.emit('data', 'Access denied\nnot logged in')
+  child.emit('close', null, 'SIGTERM')
+  const { error } = await first
+  assert.match(error, /获取连接口令时.*SIGTERM.*访问被拒绝/)
+  assert.equal(tunnel.status().state, error)
+  assert.equal(tunnel.status().login, false)
+  assert.equal(tunnel.status().active, false)
+})
+
+test('after QR creation a clean unexpected exit invalidates the session without guessing login', async () => {
+  const { child, tunnel } = simulated()
+  await tunnel.start()
+  child.stdout.emit('data', `https://${host}\n`)
+  const code = await tunnel.connect()
+  assert.equal(code.sessionId, tunnel.status().sessionId)
+  assert.ok(code.bits)
+  child.stderr.emit('data', `private ${host}`)
+  child.emit('close', 0)
+  assert.match(tunnel.status().state, /出码后.*退出码 0.*原因未知/)
+  assert.equal(tunnel.status().sessionId, null)
+  assert.equal(tunnel.status().login, false)
+})
+
+test('timeout and explicit stop are not unexpected exits', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const { tunnel } = simulated()
+  await tunnel.start()
+  t.mock.timers.tick(45000)
+  assert.match(tunnel.status().state, /超时/)
+  assert.equal(tunnel.status().active, false)
+  await tunnel.start()
+  tunnel.stop()
+  assert.equal(tunnel.status().state, '已停止')
+})
+
+test('an unknown user lookup failure does not invite login or disclose CLI text', async () => {
+  const { tunnel } = simulated(async () => {
+    throw Object.assign(new Error('private'), { stderr: `private ${host}` })
+  })
+  const response = await tunnel.connect()
+  assert.equal(response.login, false)
+  assert.match(response.error, /原因未知/)
+  assert.doesNotMatch(response.error, /private|devtunnels\.ms/)
+  assert.equal(tunnel.status().active, false)
+})
+
+test('a late invalid offer cannot mask a host exit during port verification', async () => {
+  const { child } = simulated()
+  let reads = 0
+  const tunnel = controller(
+    async () => {
+      if (++reads === 1) {
+        return result()
+      }
+      child.emit('close', 23)
+      return { available: false }
+    },
+    () => child,
+    async ([command]) => (command === 'user' ? 'signed in' : token())
+  )
+  await tunnel.start()
+  child.stdout.emit('data', `https://${host}\n`)
+  const { error } = await tunnel.connect()
+  assert.match(error, /复核端口时.*退出码 23/)
+  assert.equal(tunnel.status().state, error)
 })

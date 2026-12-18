@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ms-dev-tunnel",
   "name": "MS Dev Tunnel",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Windows 本机私有 Dev Tunnel 与离线 Orca 手机配对",
   "engines": {
     "orca": ">=1.4.306"
