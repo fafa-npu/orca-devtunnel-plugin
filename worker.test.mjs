@@ -1,7 +1,15 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
-import { connectPayload, controller, localOffer, payload, tunnelHost } from './worker.mjs'
+import {
+  connectPayload,
+  controller,
+  extractToken,
+  localOffer,
+  payload,
+  tunnelHost,
+  tunnelTarget
+} from './worker.mjs'
 
 const host = 'sample-6768.use.devtunnels.ms'
 const clientId = '00000000-0000-4000-8000-000000000001'
@@ -53,18 +61,21 @@ test('one click only mints connect for the private process and refuses wider or 
           return true
         }
       })
-      queueMicrotask(() => child.stdout.emit('data', `Hosting port 6768 at https://${host}/\r\n`))
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${host}/\r\n`)
+        child.stdout.emit('data', 'Ready to accept connections for tunnel: sample.use\r\n')
+      })
       return child
     },
     async (args) => {
       if (args[0] === 'user') {
         return loggedIn ? 'signed in' : 'not logged in'
       }
-      assert.deepEqual(args, ['token', 'sample.use', '--scopes', 'connect'])
+      assert.deepEqual(args, ['token', 'sample.use', '--scopes', 'connect', '--json'])
       if (refused) {
         throw new Error('private CLI output')
       }
-      return token()
+      return JSON.stringify({ token: token() })
     }
   )
   assert.equal((await tunnel.connect()).login, true)
@@ -188,7 +199,7 @@ test('host exit beats a late token error and does not restart on duplicate reque
     return pending.promise
   })
   await tunnel.start()
-  child.stdout.emit('data', `https://${host}`)
+  child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
   child.stdout.emit('end')
   const first = tunnel.connect()
   await requested.promise
@@ -208,7 +219,7 @@ test('host exit beats a late token error and does not restart on duplicate reque
 test('after QR creation a clean unexpected exit invalidates the session without guessing login', async () => {
   const { child, tunnel } = simulated()
   await tunnel.start()
-  child.stdout.emit('data', `https://${host}\n`)
+  child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
   const code = await tunnel.connect()
   assert.equal(code.sessionId, tunnel.status().sessionId)
   assert.ok(code.bits)
@@ -257,7 +268,7 @@ test('a late invalid offer cannot mask a host exit during port verification', as
     async ([command]) => (command === 'user' ? 'signed in' : token())
   )
   await tunnel.start()
-  child.stdout.emit('data', `https://${host}\n`)
+  child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
   const { error } = await tunnel.connect()
   assert.match(error, /复核端口时.*退出码 23/)
   assert.equal(tunnel.status().state, error)
@@ -323,7 +334,12 @@ test('connect drains a split final HTTP failure after exit and ignores stale chi
           child.emit('close', 1)
         })
       } else {
-        queueMicrotask(() => next.stdout.emit('data', `https://${host}/\n`))
+        queueMicrotask(() =>
+          next.stdout.emit(
+            'data',
+            `https://${host}/\nReady to accept connections for tunnel: sample.use\n`
+          )
+        )
       }
       return current
     },
@@ -452,4 +468,75 @@ test('a cut is neither a status terminator nor the start of a fresh diagnostic',
   child.stderr.emit('data', `"C:\\reports\\${'x'.repeat(1100)} HTTP 503 report.txt"`)
   child.emit('close', 1)
   assert.match(tunnel.status().state, /未识别错误类型/)
+})
+
+test('uses real tunnel ID from Ready line and parses JSON or multiline token output', async () => {
+  const realHost = 'xrsx2xnw-6768.asse.devtunnels.ms'
+  const realTarget = 'spiffy-fog-crkqn6c.asse'
+  const realJwt = token({ tunnelId: 'spiffy-fog-crkqn6c', clusterId: 'asse' })
+  assert.equal(tunnelTarget(`Ready to accept connections for tunnel: ${realTarget}`), realTarget)
+  assert.equal(extractToken(realJwt), realJwt)
+  assert.equal(
+    extractToken(JSON.stringify({ tunneldId: realTarget, scope: 'connect', token: realJwt })),
+    realJwt
+  )
+  assert.equal(
+    extractToken(
+      `Welcome to dev tunnels!\r\nYou are using an older version...\r\n${JSON.stringify({
+        tunneldId: realTarget,
+        scope: 'connect',
+        token: realJwt
+      })}`
+    ),
+    realJwt
+  )
+  assert.equal(
+    extractToken(
+      `Token tunnel ID: ${realTarget}\r\nToken scope: connect\r\nToken: ${realJwt}\r\n`
+    ),
+    realJwt
+  )
+  const offer = localOffer(result())
+  const encoded = connectPayload(offer, realHost, realJwt, realTarget)
+  assert.ok(encoded.startsWith('orca-devtunnel:v2:'))
+  assert.throws(() => connectPayload(offer, realHost, realJwt, 'wrong-id.asse'))
+
+  let seenArgs = null
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      this.emit('close')
+      return true
+    }
+  })
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Connect via browser: https://${realHost}\r\n`)
+        setTimeout(() => {
+          child.stdout.emit('data', `Ready to accept connections for tunnel: ${realTarget}\r\n`)
+        }, 20)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      seenArgs = args
+      return JSON.stringify({ tunneldId: realTarget, scope: 'connect', token: realJwt })
+    }
+  )
+  const code = await tunnel.connect()
+  assert.deepEqual(seenArgs, ['token', realTarget, '--scopes', 'connect', '--json'])
+  assert.ok(code.bits && code.size > 21)
+  tunnel.stop()
+})
+
+test('recognizes tunnel quota rate limit exceeded error', async () => {
+  const { child, tunnel } = simulated()
+  await tunnel.start()
+  child.stderr.emit('data', 'Error: Rate limit exceeded for tunnel creation.\n')
+  child.emit('close', 1)
+  assert.match(tunnel.status().state, /配额已满/)
 })
