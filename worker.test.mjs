@@ -186,10 +186,14 @@ test('close before address keeps the first safe diagnostic, including a split fi
   child.stderr.emit('data', `ged in https://${host} ${mobile.deviceToken}`)
   child.emit('close', 0)
   const status = tunnel.status()
-  assert.match(status.state, /取得地址前.*退出码 0.*未登录/)
+  assert.match(status.state, /建立连接时.*退出码 0.*登录微软账号/)
   assert.equal(status.login, true)
+  assert.equal(status.statusKind, 'auth_required')
   assert.doesNotMatch(JSON.stringify(status), /example\.invalid|fake\.|devtunnels\.ms|abababab/)
-  assert.deepEqual(tunnel.stop(), status)
+  const stopped = tunnel.stop()
+  assert.equal(stopped.statusKind, 'stopped')
+  assert.equal(stopped.state, '未开启')
+  assert.equal(stopped.login, false)
 })
 
 test('host exit beats a late token error and does not restart on duplicate requests', async () => {
@@ -229,7 +233,7 @@ test('after QR creation a clean unexpected exit invalidates the session without 
   assert.ok(code.bits)
   child.stderr.emit('data', `private ${host}`)
   child.emit('close', 0)
-  assert.match(tunnel.status().state, /出码后.*退出码 0.*原因未知/)
+  assert.match(tunnel.status().state, /生成配对码后.*退出码 0.*原因未知/)
   assert.equal(tunnel.status().sessionId, null)
   assert.equal(tunnel.status().login, false)
 })
@@ -241,9 +245,11 @@ test('timeout and explicit stop are not unexpected exits', async (t) => {
   t.mock.timers.tick(45000)
   assert.match(tunnel.status().state, /超时/)
   assert.equal(tunnel.status().active, false)
+  assert.equal(tunnel.status().statusKind, 'error')
   await tunnel.start()
   tunnel.stop()
-  assert.equal(tunnel.status().state, '已停止')
+  assert.equal(tunnel.status().state, '未开启')
+  assert.equal(tunnel.status().statusKind, 'stopped')
 })
 
 test('an unknown user lookup failure does not invite login or disclose CLI text', async () => {
@@ -274,7 +280,7 @@ test('a late invalid offer cannot mask a host exit during port verification', as
   await tunnel.start()
   child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
   const { error } = await tunnel.connect()
-  assert.match(error, /复核端口时.*退出码 23/)
+  assert.match(error, /核对本机端口时.*退出码 23/)
   assert.equal(tunnel.status().state, error)
 })
 
@@ -290,7 +296,7 @@ test('host exit distinguishes empty streams from opaque output without exposing 
     await tunnel.start()
     child.stdout.emit('data', text)
     child.emit('close', 1)
-    assert.match(tunnel.status().state, /取得地址前.*退出码 1.*未收到有效输出.*原因未知/)
+    assert.match(tunnel.status().state, /建立连接时.*退出码 1.*未收到有效输出.*原因未知/)
   }
   const { child, tunnel } = simulated()
   await tunnel.start()
@@ -314,7 +320,7 @@ test('host exit distinguishes empty streams from opaque output without exposing 
   child.emit('close', 1)
   assert.equal(
     tunnel.status().state,
-    'devtunnel host 在取得地址前退出（退出码 1）。有输出，但未识别错误类型，原因未知。'
+    '远程连接在建立连接时中断（退出码 1）。有输出，但未识别错误类型，原因未知。'
   )
   assert.equal(tunnel.status().login, false)
 })
@@ -352,7 +358,7 @@ test('connect drains a split final HTTP failure after exit and ignores stale chi
   const first = await tunnel.connect()
   assert.equal(
     first.error,
-    'devtunnel host 在取得地址前退出（退出码 1）。CLI 报告 HTTP 429。请向管理员反馈状态码。'
+    '远程连接在建立连接时中断（退出码 1）。服务返回 HTTP 429。请向管理员反馈此状态码。'
   )
   assert.equal(first.login, false)
   const code = await tunnel.connect()
@@ -371,9 +377,9 @@ test('only explicit host error contexts produce codes or fixed failure categorie
     ['System.Net.Sockets.SocketException (10061): private', /系统错误码 10061/],
     ['Win32 error: 5: Access denied', /系统错误码 5.*访问被拒绝/],
     ['HRESULT: 0x80072EE7', /HRESULT 0x80072ee7/],
-    ['The remote certificate is invalid', /证书验证错误/],
-    ['The request timed out', /CLI 报告超时/],
-    ['连接超时', /CLI 报告超时/]
+    ['The remote certificate is invalid', /证书验证失败/],
+    ['The request timed out', /连接请求超时/],
+    ['连接超时', /连接请求超时/]
   ]) {
     const { child, tunnel } = simulated()
     await tunnel.start()
@@ -396,9 +402,9 @@ test('host ignores timing and path fields without dropping independent evidence 
     [String.raw`C:\reports\ETIMEDOUT\data.txt`, /未识别错误类型/],
     ['https://example.invalid/logs/UntrustedRoot/2025', /未识别错误类型/],
     ['https://example.invalid/forbidden/ETIMEDOUT HTTP 503', /HTTP 503/],
-    [String.raw`C:\reports\ETIMEDOUT\data.txt certificate validation failed`, /证书验证错误/],
+    [String.raw`C:\reports\ETIMEDOUT\data.txt certificate validation failed`, /证书验证失败/],
     ['HTTP 500 ms; HTTP 429', /HTTP 429/],
-    ['HTTP 500 ms; request timed out', /CLI 报告超时/]
+    ['HTTP 500 ms; request timed out', /连接请求超时/]
   ]) {
     const { child, tunnel } = simulated()
     await tunnel.start()
@@ -422,7 +428,7 @@ test('a long diagnostic preserves its first status regardless of chunk and line 
     child.emit('close', 1)
     assert.equal(
       tunnel.status().state,
-      'devtunnel host 在取得地址前退出（退出码 1）。CLI 报告 HTTP 502。请向管理员反馈状态码。'
+      '远程连接在建立连接时中断（退出码 1）。服务返回 HTTP 502。请向管理员反馈此状态码。'
     )
   }
 })
@@ -435,7 +441,7 @@ test('quoted paths and rates are opaque, but separate errors remain visible on e
     ['HTTP 500 ms/request', /未识别错误类型/],
     ['HTTP 504 seconds/operation', /未识别错误类型/],
     [`${path} HTTP 502 Bad Gateway`, /HTTP 502/],
-    [`HTTP 500 ms/request; ${path} request timed out`, /CLI 报告超时/],
+    [`HTTP 500 ms/request; ${path} request timed out`, /连接请求超时/],
     [`HTTP 429 Too Many Requests ${path}`, /HTTP 429/]
   ]) {
     for (const stream of ['stdout', 'stderr']) {
@@ -676,12 +682,13 @@ test('named tunnel reuses existing tunnel and configured port without duplicate 
     ['show', name, '--json']
   ])
 
-  // Calling connectNamed again for the same active tunnel reuses the running host process
+  // Calling connectNamed again for the same active tunnel reuses the running host process without re-checking CLI
   const second = await tunnel.connectNamed({ name })
   assert.ok(second.bits)
   assert.equal(second.sessionId, first.sessionId)
+  assert.equal(second.pairingUrl, payload(localOffer(result()), namedHost, null))
   assert.equal(starts, 1)
-  assert.equal(cliCalls.length, 3) // only user show + reused running host
+  assert.equal(cliCalls.length, 2)
   tunnel.stop()
 })
 
@@ -843,4 +850,175 @@ test('named tunnel rejects invalid tunnel names, anonymous tunnels, and non-404 
   const refused = await anonTunnel.connectNamed('orca-public-1')
   assert.match(refused.error, /匿名访问/)
   assert.equal(anonTunnel.status().active, false)
+})
+
+test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and statusKind/mode stay accurate', async () => {
+  const name = 'orca-quiet-day2'
+  const namedHost = 'quiet777-6768.asse.devtunnels.ms'
+  const fullId = `${name}.asse`
+  let starts = 0
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      starts++
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Connect via browser: https://${namedHost}\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: fullId,
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: []
+          }
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+
+  assert.equal(tunnel.status().statusKind, 'stopped')
+  assert.equal(tunnel.status().mode, null)
+  assert.equal(tunnel.status().state, '未开启')
+
+  const started = await tunnel.startNamed({ name })
+  assert.equal(started.namedTunnel, name)
+  assert.equal(started.tunnelUrl, `https://${namedHost}`)
+  assert.equal(started.tunnelId, fullId)
+  assert.equal('bits' in started, false)
+  assert.equal('pairingUrl' in started, false)
+  assert.equal(starts, 1)
+
+  const st = tunnel.status()
+  assert.equal(st.statusKind, 'running')
+  assert.equal(st.mode, 'named')
+  assert.equal(st.state, '运行中')
+
+  // Day-1 / on-demand QR reuses running named tunnel and includes pairingUrl
+  const qrResult = await tunnel.connectNamed({ name, showQr: true })
+  assert.equal(starts, 1)
+  assert.equal(qrResult.sessionId, started.sessionId)
+  assert.ok(qrResult.bits && qrResult.size > 21)
+  assert.equal(qrResult.pairingUrl, payload(localOffer(result()), namedHost, null))
+
+  // Pre-flight invalid name must NOT poison the healthy running tunnel
+  const badName = await tunnel.connectNamed({ name: 'BAD NAME!' })
+  assert.ok(badName.error)
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().mode, 'named')
+  assert.equal(tunnel.status().state, '运行中')
+
+  // connect() must refuse to hijack a running named tunnel and must NOT poison its status
+  const collision = await tunnel.connect()
+  assert.match(collision.error, /固定连接/)
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().mode, 'named')
+  assert.equal(tunnel.status().state, '运行中')
+
+  tunnel.stop()
+  assert.equal(tunnel.status().statusKind, 'stopped')
+  assert.equal(tunnel.status().mode, null)
+  assert.equal(tunnel.status().state, '未开启')
+})
+
+test('stopAndSwitch cleanly switches between named and ephemeral modes, and login reports neutral resume state', async () => {
+  const name = 'orca-switch-box'
+  const namedHost = 'sw111111-6768.use.devtunnels.ms'
+  const ephemHost = 'ep222222-6768.use.devtunnels.ms'
+  const ephemTarget = 'ep222222.use'
+  const ephemJwt = token({ tunnelId: 'ep222222', clusterId: 'use' })
+  let killed = 0
+  const tunnel = controller(
+    async () => result(),
+    (_port, tunnelName) => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() {
+          killed++
+          queueMicrotask(() => this.emit('close', 0))
+          return true
+        }
+      })
+      queueMicrotask(() => {
+        if (tunnelName) {
+          child.stdout.emit('data', `https://${namedHost}\r\n`)
+          child.stdout.emit('data', `Ready to accept connections for tunnel: ${name}.use\r\n`)
+        } else {
+          child.stdout.emit('data', `https://${ephemHost}\r\n`)
+          child.stdout.emit('data', `Ready to accept connections for tunnel: ${ephemTarget}\r\n`)
+        }
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user' && args[1] === 'login') return 'ok'
+      if (args[0] === 'user') return 'signed in'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: `${name}.use`,
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: []
+          }
+        })
+      }
+      if (args[0] === 'token') return JSON.stringify({ token: ephemJwt })
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+
+  // Login completion must NOT hardcode legacy button copy
+  const loginRes = await tunnel.login()
+  assert.equal(loginRes.signedIn, true)
+  assert.equal(tunnel.status().state, '登录已完成，正在继续开启连接…')
+  assert.doesNotMatch(tunnel.status().state, /连接手机/)
+
+  // Start named tunnel -> switch to ephemeral with stopAndSwitch
+  const namedRes = await tunnel.startNamed({ name })
+  assert.ok(namedRes.sessionId)
+  assert.equal(tunnel.status().mode, 'named')
+
+  const ephemRes = await tunnel.connect({ stopAndSwitch: true })
+  assert.ok(ephemRes.bits)
+  assert.equal(killed, 1)
+  assert.equal(tunnel.status().mode, 'ephemeral')
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().state, '运行中（临时连接）')
+
+  // Switch back to named with stopAndSwitch
+  const backRes = await tunnel.startNamed({ name, stopAndSwitch: true })
+  assert.ok(backRes.sessionId)
+  assert.equal(killed, 2)
+  assert.equal(tunnel.status().mode, 'named')
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().state, '运行中')
+
+  tunnel.stop()
+})
+
+test('stop() clears stale failure state after an error', async () => {
+  const { tunnel } = simulated(async () => 'not logged in')
+  const failRes = await tunnel.connect()
+  assert.equal(failRes.login, true)
+  assert.equal(tunnel.status().statusKind, 'auth_required')
+  assert.equal(tunnel.status().login, true)
+
+  const cleared = tunnel.stop()
+  assert.equal(cleared.statusKind, 'stopped')
+  assert.equal(cleared.state, '未开启')
+  assert.equal(cleared.login, false)
 })
