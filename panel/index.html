@@ -59,6 +59,21 @@
       margin-inline: auto;
       image-rendering: pixelated;
     }
+    .meta {
+      margin: 8px 0;
+      padding: 8px;
+      border: 1px solid var(--orca-border);
+      border-radius: 6px;
+      background: var(--orca-secondary);
+      font-size: 12px;
+    }
+    .meta div + div {
+      margin-top: 4px;
+    }
+    code {
+      font-family: ui-monospace, Consolas, monospace;
+      word-break: break-all;
+    }
   </style>
   <h2>本机 · Microsoft Dev Tunnel</h2>
   <strong id="computer"></strong>
@@ -79,6 +94,22 @@
     <div id="frame"><canvas id="qr" hidden></canvas></div>
     <button id="hide" hidden>立即隐藏</button>
   </section>
+  <section id="planA">
+    <h2>方案 A · 固定命名私有隧道（免 App Registration，配合自编译 Orca iOS 微软登录）</h2>
+    <p>
+      使用固定私有隧道名复用稳定地址，iPhone 通过微软账号直连，无需 connect 口令。停止仅结束本机
+      host 进程，不删除隧道。
+    </p>
+    <label>
+      固定隧道名称（3-50 位小写字母、数字、连字符）
+      <input autocomplete="off" id="tunnelName" maxlength="50" />
+    </label>
+    <button id="connectNamed" disabled>启动固定私有隧道并生成配对码</button>
+    <div id="tunnelInfo" class="meta" hidden>
+      <div>隧道地址：<code id="tunnelUrl"></code></div>
+      <div>隧道 ID：<code id="tunnelId"></code></div>
+    </div>
+  </section>
   <details>
     <summary>旧模式 · 普通码或 Entra 配置码</summary>
     <button id="start" disabled>启动私有隧道</button>
@@ -98,12 +129,28 @@
   </details>
   <script>
     const el = (id) => document.getElementById(id)
+    const storageKey = 'ms-dev-tunnel:namedTunnel'
     let timer,
       busy = false,
       generation = 0,
       poll = 0,
       refreshing = false,
-      sessionId = null
+      sessionId = null,
+      tunnelNameInitialized = false,
+      lastConnect = { name: 'connect', input: {} }
+    function readSavedName() {
+      try {
+        return localStorage.getItem(storageKey) || ''
+      } catch {
+        return ''
+      }
+    }
+    function saveTunnelName(value) {
+      try {
+        if (value) localStorage.setItem(storageKey, value)
+        else localStorage.removeItem(storageKey)
+      } catch {}
+    }
     function clearCode() {
       clearTimeout(timer)
       el('qr').width = 0
@@ -165,14 +212,30 @@
       try {
         const result = await orca.plugin.request('status', {})
         if (ticket !== poll) return
-        const { active, state, computer, login } = result
+        const {
+          active,
+          state,
+          computer,
+          login,
+          defaultTunnelName,
+          tunnelUrl,
+          tunnelId
+        } = result
         if (!result.sessionId || result.sessionId !== sessionId) clearCode()
         sessionId = result.sessionId
         if (el('state').textContent !== state) el('state').textContent = state
         el('computer').textContent = computer
+        if (!tunnelNameInitialized) {
+          el('tunnelName').value = readSavedName() || defaultTunnelName || ''
+          tunnelNameInitialized = true
+        }
+        el('tunnelUrl').textContent = tunnelUrl || ''
+        el('tunnelId').textContent = tunnelId || ''
+        el('tunnelInfo').hidden = !tunnelUrl && !tunnelId
         const pending = busy || result.busy
         el('login').hidden = pending || !login
         el('connect').disabled = pending
+        el('connectNamed').disabled = pending
         el('start').disabled = pending || active
         el('stop').disabled = pending || !active
         el('manual').disabled = el('configured').disabled = pending || !sessionId
@@ -198,8 +261,10 @@
       el('error').textContent = ''
       el('login').hidden = true
       el('connect').disabled = true
+      el('connectNamed').disabled = true
       el('state').textContent = {
         connect: '正在检查 CLI 和登录状态',
+        connectNamed: '正在准备固定私有隧道',
         login: '正在等待微软登录',
         stop: '正在停止',
         start: '正在读取本机配对',
@@ -210,8 +275,13 @@
         let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
         if (id !== generation || document.hidden) return
         if (name === 'login' && result.signedIn) {
-          el('state').textContent = '正在检查 CLI 和登录状态'
-          result = await orca.plugin.request('connect', {}, { timeoutMs: 110000 })
+          el('state').textContent =
+            lastConnect.name === 'connectNamed'
+              ? '正在准备固定私有隧道'
+              : '正在检查 CLI 和登录状态'
+          result = await orca.plugin.request(lastConnect.name, lastConnect.input, {
+            timeoutMs: 110000
+          })
         }
         if (id !== generation || document.hidden) return
         if (result.bits) {
@@ -232,7 +302,19 @@
       }
     }
     el('start').onclick = () => run('start', {})
-    el('connect').onclick = () => run('connect', {})
+    el('connect').onclick = () => {
+      lastConnect = { name: 'connect', input: {} }
+      run('connect', {})
+    }
+    el('connectNamed').onclick = () => {
+      const name = el('tunnelName').value.trim()
+      saveTunnelName(name)
+      lastConnect = { name: 'connectNamed', input: { name } }
+      run('connectNamed', { name })
+    }
+    el('tunnelName').addEventListener('input', () => {
+      saveTunnelName(el('tunnelName').value.trim())
+    })
     el('login').onclick = () => run('login', {})
     el('stop').onclick = () => run('stop', {})
     el('configured').onclick = () =>

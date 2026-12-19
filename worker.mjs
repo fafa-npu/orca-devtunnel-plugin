@@ -11,10 +11,39 @@ import { boundedLine, diagnosticFields } from './host-output.mjs'
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
+const tunnelNamePattern = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/
 const options = { windowsHide: true, shell: false }
 const computer = hostname()
   .replace(/[^a-zA-Z0-9._-]/g, '-')
   .slice(0, 63)
+
+export function validateTunnelName(name) {
+  const value = typeof name === 'string' ? name.trim() : ''
+  if (!tunnelNamePattern.test(value)) {
+    throw new Error('Invalid tunnel name')
+  }
+  return value
+}
+
+export function defaultTunnelName(name = computer) {
+  const slug = String(name ?? '')
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+  const trimmed = (slug ? `orca-${slug}` : 'orca-desktop').slice(0, 40).replace(/-+$/, '')
+  return tunnelNamePattern.test(trimmed) ? trimmed : 'orca-desktop'
+}
+
+export function parseCliJson(output) {
+  const text = stripVTControlCharacters(String(output ?? '')).trim()
+  const jsonStart = text.indexOf('{')
+  const jsonEnd = text.lastIndexOf('}')
+  if (jsonStart === -1 || jsonEnd <= jsonStart) {
+    throw new Error('Invalid CLI JSON output')
+  }
+  return JSON.parse(text.slice(jsonStart, jsonEnd + 1))
+}
 
 async function cli(args) {
   const { stdout } = await promisify(execFile)(executable('devtunnel.exe'), args, {
@@ -75,20 +104,16 @@ export function extractToken(output) {
   if (/^[\w-]+\.[\w-]+\.[\w-]+$/.test(text)) {
     return text
   }
-  const jsonStart = text.indexOf('{')
-  const jsonEnd = text.lastIndexOf('}')
-  if (jsonStart !== -1 && jsonEnd > jsonStart) {
-    try {
-      const parsed = JSON.parse(text.slice(jsonStart, jsonEnd + 1))
-      if (
-        typeof parsed?.token === 'string' &&
-        /^[\w-]+\.[\w-]+\.[\w-]+$/.test(parsed.token.trim())
-      ) {
-        return parsed.token.trim()
-      }
-    } catch {
-      // Fall back to text lines.
+  try {
+    const parsed = parseCliJson(text)
+    if (
+      typeof parsed?.token === 'string' &&
+      /^[\w-]+\.[\w-]+\.[\w-]+$/.test(parsed.token.trim())
+    ) {
+      return parsed.token.trim()
     }
+  } catch {
+    // Fall back to text lines.
   }
   for (const line of text.split(/\r?\n/)) {
     const match = /^\s*Token:\s*([\w-]+\.[\w-]+\.[\w-]+)\s*$/i.exec(line)
@@ -282,13 +307,31 @@ function exitReason(code, signal) {
   return Object.hasOwn(constants.signals, signal) ? `信号 ${signal}` : '退出状态未知'
 }
 
+function isTunnelNotFound(error) {
+  const text = stripVTControlCharacters(
+    `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`
+  )
+  return /\b(?:tunnel not found|not found|404)\b/i.test(text)
+}
+
+function hasAnonymousAccess(info) {
+  const entries = Array.isArray(info?.accessControl) ? info.accessControl : []
+  return entries.some(
+    (entry) => String(entry?.type ?? '').toLowerCase() === 'anonymous' && entry?.isDeny !== true
+  )
+}
+
 export function controller(
   read = readLocal,
-  launch = (port) =>
-    spawn(executable('devtunnel.exe'), ['host', '-p', port, '--protocol', 'http'], {
-      ...options,
-      stdio: ['ignore', 'pipe', 'pipe']
-    }),
+  launch = (port, tunnelName) =>
+    spawn(
+      executable('devtunnel.exe'),
+      tunnelName ? ['host', tunnelName] : ['host', '-p', port, '--protocol', 'http'],
+      {
+        ...options,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }
+    ),
   run = cli
 ) {
   let state = '已停止'
@@ -296,14 +339,25 @@ export function controller(
   let epoch = 0
   let failure
   let busy = false
-  const status = () => ({
-    state: failure ?? state,
-    login: failure?.includes(signIn) ?? false,
-    busy: busy || !!running?.stopping || !!running?.exited,
-    sessionId: running?.host ? running.id : null,
-    active: !!running,
-    computer
-  })
+  const suggestedTunnelName = defaultTunnelName(computer)
+  const status = () => {
+    const host = running?.host ?? null
+    const tunnelId = host
+      ? (running.tunnelId ?? (running.named ? `${running.named}.${host.split('.')[1]}` : null))
+      : null
+    return {
+      state: failure ?? state,
+      login: failure?.includes(signIn) ?? false,
+      busy: busy || !!running?.stopping || !!running?.exited,
+      sessionId: host ? running.id : null,
+      active: !!running,
+      computer,
+      defaultTunnelName: suggestedTunnelName,
+      namedTunnel: running?.named ?? null,
+      tunnelUrl: host ? `https://${host}` : null,
+      tunnelId
+    }
+  }
   function fail(message) {
     failure ??= message
   }
@@ -337,11 +391,16 @@ export function controller(
     }
     return status()
   }
-  async function startHost() {
+  async function startHost(tunnelName = null, initialTunnelId = null) {
     if (running) {
       return status()
     }
-    const session = { id: randomUUID(), phase: '取得地址前' }
+    const session = {
+      id: randomUUID(),
+      phase: '取得地址前',
+      named: tunnelName,
+      tunnelId: initialTunnelId
+    }
     session.started = new Promise((resolve) => {
       session.ready = resolve
     })
@@ -356,8 +415,8 @@ export function controller(
         return status()
       }
       session.port = port
-      state = '正在启动私有隧道'
-      const child = (session.child = launch(port))
+      state = tunnelName ? `正在启动固定私有隧道 ${tunnelName}` : '正在启动私有隧道'
+      const child = (session.child = tunnelName ? launch(port, tunnelName) : launch(port))
       child.on('error', (error) => {
         if (running !== session || session.stopping || session.exited) {
           return
@@ -438,7 +497,7 @@ export function controller(
           if (session.exited) {
             return
           }
-          if (!session.tunnelId) {
+          if (!session.tunnelId || session.tunnelId === initialTunnelId) {
             const target = tunnelTarget(line)
             if (target) {
               session.tunnelId = target
@@ -454,7 +513,9 @@ export function controller(
             session.host = host
             session.phase = '取得地址后'
             session.ready()
-            state = '私有隧道运行中（未探测外网）'
+            state = tunnelName
+              ? `固定私有隧道运行中（${tunnelName}，未探测外网）`
+              : '私有隧道运行中（未探测外网）'
           }
         }
         function finish() {
@@ -522,14 +583,14 @@ export function controller(
       return { error: '检查本机配对及两个 ID（均须为非零 GUID）' }
     }
   }
-  async function exclusive(action) {
+  async function exclusive(action, ownsHost = false) {
     if (busy || running?.stopping || running?.exited) {
       return { error: '正在准备连接' }
     }
     busy = true
     failure = undefined
     const before = epoch
-    const ownsNewHost = action === connect && !running
+    const ownsNewHost = ownsHost && !running
     try {
       const result = await action()
       if (running?.closed) {
@@ -550,34 +611,40 @@ export function controller(
       busy = false
     }
   }
+  async function ensureCliSignedIn() {
+    state = '正在检查 CLI 和登录状态'
+    if (run === cli) {
+      try {
+        executable('devtunnel.exe')
+      } catch {
+        return '请安装微软 Dev Tunnels CLI 并将 devtunnel.exe 加入 PATH，重启 Orca。'
+      }
+      try {
+        executable('orca.exe')
+      } catch {
+        return '请将官方 orca.exe CLI 加入 PATH，重启 Orca。'
+      }
+    }
+    try {
+      const account = await run(['user', 'show'])
+      const reason = diagnostic(account)
+      if (reason || !account.trim()) {
+        return reason ?? '登录状态为空，请核对 devtunnel user show。'
+      }
+    } catch (error) {
+      return (
+        diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+        '无法确认登录状态，原因未知，请在本机核对 devtunnel user show。'
+      )
+    }
+    return null
+  }
   async function connect() {
     const before = epoch
     try {
-      state = '正在检查 CLI 和登录状态'
-      if (run === cli) {
-        try {
-          executable('devtunnel.exe')
-        } catch {
-          return { error: '请安装微软 Dev Tunnels CLI 并将 devtunnel.exe 加入 PATH，重启 Orca。' }
-        }
-        try {
-          executable('orca.exe')
-        } catch {
-          return { error: '请将官方 orca.exe CLI 加入 PATH，重启 Orca。' }
-        }
-      }
-      try {
-        const account = await run(['user', 'show'])
-        const reason = diagnostic(account)
-        if (reason || !account.trim()) {
-          return { error: reason ?? '登录状态为空，请核对 devtunnel user show。' }
-        }
-      } catch (error) {
-        return {
-          error:
-            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-            '无法确认登录状态，原因未知，请在本机核对 devtunnel user show。'
-        }
+      const authError = await ensureCliSignedIn()
+      if (authError) {
+        return { error: authError }
       }
       if (epoch !== before || failure || running?.exited) {
         return { error: '已取消' }
@@ -655,6 +722,149 @@ export function controller(
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
     }
   }
+  async function connectNamed(rawName) {
+    let name
+    try {
+      name = validateTunnelName(rawName)
+    } catch {
+      return {
+        error: '隧道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。'
+      }
+    }
+    if (running && running.named !== name) {
+      return { error: '当前已有其他隧道运行中，请先点击「停止」后再切换命名隧道。' }
+    }
+    const before = epoch
+    try {
+      const authError = await ensureCliSignedIn()
+      if (authError) {
+        return { error: authError }
+      }
+      if (epoch !== before || failure || running?.exited) {
+        return { error: '已取消' }
+      }
+      if (!running) {
+        state = '正在读取本机配对'
+        const { port } = localOffer(await read())
+        if (epoch !== before || failure) {
+          return { error: '已取消' }
+        }
+        state = `正在检查命名隧道 ${name}`
+        let tunnelInfo = null
+        let found = false
+        let showRaw
+        try {
+          showRaw = await run(['show', name, '--json'])
+          found = true
+        } catch (error) {
+          if (!isTunnelNotFound(error)) {
+            return {
+              error:
+                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+                '无法查询命名隧道，原因未知，请核对 CLI 版本与登录状态。'
+            }
+          }
+        }
+        if (found) {
+          try {
+            const parsed = parseCliJson(showRaw)
+            tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
+          } catch {
+            return { error: '无法解析命名隧道信息，请核对官方 CLI 版本。' }
+          }
+          if (hasAnonymousAccess(tunnelInfo)) {
+            return { error: '该命名隧道已开启匿名访问，为安全起见拒绝使用，请改用私有隧道名称。' }
+          }
+        } else {
+          state = `正在创建私有命名隧道 ${name}`
+          let createRaw
+          try {
+            createRaw = await run(['create', name, '--expiration', '30d', '--json'])
+          } catch (error) {
+            return {
+              error:
+                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+                '创建命名隧道失败，原因未知，请核对名称与账号隧道配额。'
+            }
+          }
+          try {
+            const parsed = parseCliJson(createRaw)
+            tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
+          } catch {
+            return { error: '无法解析创建隧道输出，请核对官方 CLI 版本。' }
+          }
+        }
+        if (epoch !== before || failure) {
+          return { error: '已取消' }
+        }
+        const ports = Array.isArray(tunnelInfo?.ports) ? tunnelInfo.ports : []
+        const portExists = ports.some((entry) => Number(entry?.portNumber) === Number(port))
+        if (!portExists) {
+          state = `正在为命名隧道注册端口 ${port}`
+          try {
+            await run(['port', 'create', name, '-p', port, '--protocol', 'http', '--json'])
+          } catch (error) {
+            return {
+              error:
+                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+                '为命名隧道添加端口失败，原因未知，请核对 CLI 版本与权限。'
+            }
+          }
+        }
+        if (epoch !== before || failure) {
+          return { error: '已取消' }
+        }
+        const knownTunnelId =
+          typeof tunnelInfo?.tunnelId === 'string' && tunnelInfo.tunnelId.includes('.')
+            ? tunnelInfo.tunnelId.trim()
+            : null
+        await startHost(name, knownTunnelId)
+      }
+      const session = running
+      if (!session || session.stopping) {
+        return { error: '请检查本机 Orca 手机配对权限和端口。' }
+      }
+      await session.started
+      if (!session.host || running !== session) {
+        return { error: state }
+      }
+      if (!session.tunnelId) {
+        let waitTimer
+        await Promise.race([
+          session.tunnelReady,
+          new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, 3000)
+          })
+        ])
+        clearTimeout(waitTimer)
+      }
+      if (!session.host || running !== session) {
+        return { error: state }
+      }
+      const host = session.host
+      const cluster = host.split('.')[1]
+      const target = session.tunnelId ?? `${name}.${cluster}`
+      session.phase = '复核端口时'
+      state = '正在复核本机配对和端口'
+      const offer = localOffer(await read())
+      if (running !== session || host !== session.host || session.port !== offer.port) {
+        return { error: '本机端口或隧道已变化，请停止后重新启动。' }
+      }
+      const text = payload(offer, host, null)
+      const { size, data } = qr.create(text, { errorCorrectionLevel: 'M' }).modules
+      session.phase = '出码后'
+      state = `固定私有隧道运行中（${name}，未探测外网）`
+      return {
+        size,
+        bits: data.join(''),
+        sessionId: session.id,
+        tunnelUrl: `https://${host}`,
+        tunnelId: target
+      }
+    } catch {
+      return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
+    }
+  }
   async function login() {
     state = '正在等待微软登录'
     try {
@@ -674,7 +884,9 @@ export function controller(
     stop: () => stop(),
     status,
     code: (config) => exclusive(() => code(config)),
-    connect: () => exclusive(connect),
+    connect: () => exclusive(connect, true),
+    connectNamed: (input) =>
+      exclusive(() => connectNamed(typeof input === 'string' ? input : input?.name), true),
     login: () => exclusive(login)
   }
 }

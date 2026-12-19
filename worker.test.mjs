@@ -4,12 +4,16 @@ import { EventEmitter } from 'node:events'
 import {
   connectPayload,
   controller,
+  defaultTunnelName,
   extractToken,
   localOffer,
+  parseCliJson,
   payload,
   tunnelHost,
-  tunnelTarget
+  tunnelTarget,
+  validateTunnelName
 } from './worker.mjs'
+import qr from './qr.mjs'
 
 const host = 'sample-6768.use.devtunnels.ms'
 const clientId = '00000000-0000-4000-8000-000000000001'
@@ -539,4 +543,304 @@ test('recognizes tunnel quota rate limit exceeded error', async () => {
   child.stderr.emit('data', 'Error: Rate limit exceeded for tunnel creation.\n')
   child.emit('close', 1)
   assert.match(tunnel.status().state, /配额已满/)
+})
+
+test('named tunnel creates private tunnel when show returns not found, adds port, hosts name, and generates standard pairing QR', async () => {
+  const name = 'orca-my-desktop'
+  const namedHost = 'abc12345-6768.asse.devtunnels.ms'
+  const fullId = `${name}.asse`
+  const cliCalls = []
+  let launchArgs = null
+  let kills = 0
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      kills++
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const tunnel = controller(
+    async () => result(),
+    (port, tunnelName) => {
+      launchArgs = [port, tunnelName]
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Connect via browser: https://${namedHost}\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      cliCalls.push(args)
+      assert.ok(!args.includes('--allow-anonymous'), 'must never pass --allow-anonymous')
+      assert.ok(!args.includes('-a'), 'must never pass -a')
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        throw Object.assign(new Error('Command failed'), {
+          stderr: `Tunnel not found: ${name}\r\n`
+        })
+      }
+      if (args[0] === 'create') {
+        return JSON.stringify({ tunnel: { tunnelId: fullId, ports: [], accessControl: [] } })
+      }
+      if (args[0] === 'port') {
+        return JSON.stringify({ portNumber: 6768, protocol: 'http' })
+      }
+      throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
+    }
+  )
+  const code = await tunnel.connectNamed({ name })
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', name, '--json'],
+    ['create', name, '--expiration', '30d', '--json'],
+    ['port', 'create', name, '-p', '6768', '--protocol', 'http', '--json']
+  ])
+  assert.deepEqual(launchArgs, ['6768', name])
+  assert.equal(code.tunnelUrl, `https://${namedHost}`)
+  assert.equal(code.tunnelId, fullId)
+
+  const expectedQr = qr.create(payload(localOffer(result()), namedHost, null), {
+    errorCorrectionLevel: 'M'
+  }).modules
+  assert.equal(code.size, expectedQr.size)
+  assert.equal(code.bits, expectedQr.data.join(''))
+
+  const st = tunnel.status()
+  assert.equal(st.active, true)
+  assert.equal(st.namedTunnel, name)
+  assert.equal(st.tunnelUrl, `https://${namedHost}`)
+  assert.equal(st.tunnelId, fullId)
+
+  // stop() only kills devtunnel host, never deletes the named tunnel
+  tunnel.stop()
+  assert.equal(kills, 1)
+  assert.equal(
+    cliCalls.some((args) => args[0] === 'delete'),
+    false
+  )
+  assert.equal(tunnel.status().active, false)
+  assert.equal(tunnel.status().tunnelUrl, null)
+  assert.equal(tunnel.status().tunnelId, null)
+})
+
+test('named tunnel reuses existing tunnel and configured port without duplicate create or port create', async () => {
+  const name = 'orca-stable-box'
+  const namedHost = 'fixed999-6768.use.devtunnels.ms'
+  const fullId = `${name}.use`
+  const cliCalls = []
+  let starts = 0
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const tunnel = controller(
+    async () => result(),
+    (port, tunnelName) => {
+      starts++
+      assert.equal(port, '6768')
+      assert.equal(tunnelName, name)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      cliCalls.push(args)
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: fullId,
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: []
+          }
+        })
+      }
+      throw new Error(`Unexpected CLI call: ${args.join(' ')}`)
+    }
+  )
+  const first = await tunnel.connectNamed(name)
+  assert.ok(first.bits)
+  assert.equal(first.tunnelUrl, `https://${namedHost}`)
+  assert.equal(first.tunnelId, fullId)
+  assert.equal(starts, 1)
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', name, '--json']
+  ])
+
+  // Calling connectNamed again for the same active tunnel reuses the running host process
+  const second = await tunnel.connectNamed({ name })
+  assert.ok(second.bits)
+  assert.equal(second.sessionId, first.sessionId)
+  assert.equal(starts, 1)
+  assert.equal(cliCalls.length, 3) // only user show + reused running host
+  tunnel.stop()
+})
+
+test('named tunnel handles CLI welcome/upgrade banner before JSON in show and create', async () => {
+  const banner = 'Welcome to dev tunnels!\r\nYou are using an older version of devtunnel.\r\n'
+  assert.deepEqual(parseCliJson(`${banner}{"ok":true}`), { ok: true })
+  assert.throws(() => parseCliJson('no json here'))
+
+  const name = 'orca-banner-test'
+  const namedHost = 'bann1234-6768.asse.devtunnels.ms'
+  const fullId = `${name}.asse`
+  const cliCalls = []
+  let showReturnsFound = false
+  const makeChild = () =>
+    Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      kill() {
+        this.emit('close', 0)
+        return true
+      }
+    })
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeChild()
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Connect via browser: https://${namedHost}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      cliCalls.push(args)
+      if (args[0] === 'user') return 'signed in'
+      if (args[0] === 'show') {
+        if (!showReturnsFound) {
+          throw Object.assign(new Error('not found'), { stdout: `Tunnel not found: ${name}` })
+        }
+        return `${banner}${JSON.stringify({
+          tunnel: {
+            tunnelId: fullId,
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: []
+          }
+        })}`
+      }
+      if (args[0] === 'create') {
+        return `${banner}${JSON.stringify({
+          tunnel: { tunnelId: fullId, ports: [], accessControl: [] }
+        })}`
+      }
+      if (args[0] === 'port') {
+        return `${banner}${JSON.stringify({ portNumber: 6768, protocol: 'http' })}`
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+
+  // Path 1: banner before create JSON
+  const created = await tunnel.connectNamed(name)
+  assert.ok(created.bits)
+  assert.equal(created.tunnelId, fullId)
+  tunnel.stop()
+
+  // Path 2: banner before show JSON (reuses existing tunnel without create/port create)
+  showReturnsFound = true
+  cliCalls.length = 0
+  const reused = await tunnel.connectNamed(name)
+  assert.ok(reused.bits)
+  assert.equal(reused.tunnelId, fullId)
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', name, '--json']
+  ])
+  tunnel.stop()
+})
+
+test('named tunnel rejects invalid tunnel names, anonymous tunnels, and non-404 show errors', async () => {
+  for (const bad of [
+    '',
+    'ab',
+    'a'.repeat(51),
+    'Orca-Dev',
+    '-orca-dev',
+    'orca-dev-',
+    'orca_dev',
+    'orca dev',
+    'orca;whoami',
+    null,
+    undefined
+  ]) {
+    assert.throws(() => validateTunnelName(bad))
+  }
+  assert.equal(validateTunnelName('  orca-dev-1  '), 'orca-dev-1')
+  assert.equal(defaultTunnelName('MY_PC.corp.local'), 'orca-my-pc-corp-local')
+  assert.ok(defaultTunnelName('a'.repeat(80)).length <= 40)
+  assert.equal(validateTunnelName(defaultTunnelName('---')), 'orca-desktop')
+
+  let cliCalled = false
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      throw new Error('must not launch')
+    },
+    async () => {
+      cliCalled = true
+      return 'signed in'
+    }
+  )
+  const badRes = await tunnel.connectNamed({ name: 'INVALID_NAME!' })
+  assert.ok(badRes.error)
+  assert.equal(cliCalled, false)
+  assert.equal(tunnel.status().active, false)
+
+  // Non-404 show error must not attempt to create
+  const calls = []
+  const authFailTunnel = controller(
+    async () => result(),
+    () => {
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      calls.push(args)
+      if (args[0] === 'user') return 'signed in'
+      if (args[0] === 'show') {
+        throw Object.assign(new Error('denied'), { stderr: 'Access denied' })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const denied = await authFailTunnel.connectNamed('orca-valid-1')
+  assert.match(denied.error, /访问被拒绝/)
+  assert.deepEqual(calls, [
+    ['user', 'show'],
+    ['show', 'orca-valid-1', '--json']
+  ])
+
+  // Existing tunnel with anonymous accessControl must be refused
+  const anonTunnel = controller(
+    async () => result(),
+    () => {
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'signed in'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'orca-public-1.asse',
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: [{ type: 'Anonymous', scopes: ['connect'] }]
+          }
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const refused = await anonTunnel.connectNamed('orca-public-1')
+  assert.match(refused.error, /匿名访问/)
+  assert.equal(anonTunnel.status().active, false)
 })
