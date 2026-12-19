@@ -262,3 +262,194 @@ test('a late invalid offer cannot mask a host exit during port verification', as
   assert.match(error, /复核端口时.*退出码 23/)
   assert.equal(tunnel.status().state, error)
 })
+
+test('host exit distinguishes empty streams from opaque output without exposing numeric lookalikes', async () => {
+  for (const text of [
+    '',
+    '\r\n \t\x1b[32m\x1b[0m',
+    '\u0000\u200b',
+    ' '.repeat(1100),
+    Buffer.from([0xff])
+  ]) {
+    const { child, tunnel } = simulated()
+    await tunnel.start()
+    child.stdout.emit('data', text)
+    child.emit('close', 1)
+    assert.match(tunnel.status().state, /取得地址前.*退出码 1.*未收到有效输出.*原因未知/)
+  }
+  const { child, tunnel } = simulated()
+  await tunnel.start()
+  const secret = [
+    `https://${host}:403/${mobile.deviceToken}`,
+    `C:\\private\\HTTP 401\\${token()}`,
+    'HTTP 407@example.invalid',
+    'HTTP 500.123.45.67',
+    'HTTP 401:8443',
+    'http:403',
+    'HTTP 599',
+    'HTTP status code: 403-secret',
+    'port 10061, account 404, code 503',
+    'Win32 error 100610',
+    'Socket error 10061/private',
+    'System error 6768',
+    'HRESULT: 0x80070005deadbeef',
+    'HRESULT: 0x12345678'
+  ].join('\n')
+  child.stderr.emit('data', secret)
+  child.emit('close', 1)
+  assert.equal(
+    tunnel.status().state,
+    'devtunnel host 在取得地址前退出（退出码 1）。有输出，但未识别错误类型，原因未知。'
+  )
+  assert.equal(tunnel.status().login, false)
+})
+
+test('connect drains a split final HTTP failure after exit and ignores stale child callbacks', async () => {
+  const { child } = simulated()
+  const next = simulated().child
+  const children = [child, next]
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const current = children.shift()
+      if (current === child) {
+        queueMicrotask(() => {
+          child.stdout.emit('data', `opaque ${token()}\n`)
+          child.stderr.emit('data', 'HTTP/1.1 4')
+          child.emit('exit', 1)
+          child.stderr.emit('data', `29 Too Many Requests ${mobile.deviceToken}`)
+          child.stderr.emit('end')
+          child.stdout.emit('data', 'not logged in\n')
+          child.emit('close', 1)
+        })
+      } else {
+        queueMicrotask(() => next.stdout.emit('data', `https://${host}/\n`))
+      }
+      return current
+    },
+    async ([command]) => (command === 'user' ? 'signed in' : token())
+  )
+  const first = await tunnel.connect()
+  assert.equal(
+    first.error,
+    'devtunnel host 在取得地址前退出（退出码 1）。CLI 报告 HTTP 429。请向管理员反馈状态码。'
+  )
+  assert.equal(first.login, false)
+  const code = await tunnel.connect()
+  assert.ok(code.bits)
+  const current = tunnel.status()
+  child.stdout.emit('data', 'HTTP 503\n')
+  child.stdout.emit('end')
+  child.emit('error', new Error('stale'))
+  assert.deepEqual(tunnel.status(), current)
+  tunnel.stop()
+})
+
+test('only explicit host error contexts produce codes or fixed failure categories', async () => {
+  for (const [line, expected] of [
+    ['Response status code does not indicate success: 403 (Forbidden).', /HTTP 403.*访问被拒绝/],
+    ['System.Net.Sockets.SocketException (10061): private', /系统错误码 10061/],
+    ['Win32 error: 5: Access denied', /系统错误码 5.*访问被拒绝/],
+    ['HRESULT: 0x80072EE7', /HRESULT 0x80072ee7/],
+    ['The remote certificate is invalid', /证书验证错误/],
+    ['The request timed out', /CLI 报告超时/],
+    ['连接超时', /CLI 报告超时/]
+  ]) {
+    const { child, tunnel } = simulated()
+    await tunnel.start()
+    for (const byte of Buffer.from(`${line} private@example.invalid`)) {
+      child.stdout.emit('data', Buffer.from([byte]))
+    }
+    child.stdout.emit('end')
+    child.emit('exit', 1)
+    child.emit('close', 1)
+    assert.match(tunnel.status().state, expected)
+    assert.doesNotMatch(tunnel.status().state, /private|example/)
+  }
+})
+
+test('host ignores timing and path fields without dropping independent evidence on the same line', async () => {
+  for (const [line, expected] of [
+    ['HTTP 500 ms', /未识别错误类型/],
+    ['HTTP/2 408 milliseconds', /未识别错误类型/],
+    ['HTTP 504 秒', /未识别错误类型/],
+    [String.raw`C:\reports\ETIMEDOUT\data.txt`, /未识别错误类型/],
+    ['https://example.invalid/logs/UntrustedRoot/2025', /未识别错误类型/],
+    ['https://example.invalid/forbidden/ETIMEDOUT HTTP 503', /HTTP 503/],
+    [String.raw`C:\reports\ETIMEDOUT\data.txt certificate validation failed`, /证书验证错误/],
+    ['HTTP 500 ms; HTTP 429', /HTTP 429/],
+    ['HTTP 500 ms; request timed out', /CLI 报告超时/]
+  ]) {
+    const { child, tunnel } = simulated()
+    await tunnel.start()
+    child.stderr.emit('data', `${line}\n`)
+    child.emit('close', 1)
+    assert.match(tunnel.status().state, expected)
+    assert.doesNotMatch(tunnel.status().state, /example|reports|HTTP 500/)
+  }
+})
+
+test('a long diagnostic preserves its first status regardless of chunk and line endings', async () => {
+  const line = `HTTP 502 ${'x'.repeat(1024)}`
+  for (const chunks of [[`${line}\n`], [line, '\n'], [line], [...line, '\r', '\n']]) {
+    const { child, tunnel } = simulated()
+    await tunnel.start()
+    for (const chunk of chunks) {
+      child.stdout.emit('data', chunk)
+    }
+    child.emit('exit', 1)
+    child.stdout.emit('end')
+    child.emit('close', 1)
+    assert.equal(
+      tunnel.status().state,
+      'devtunnel host 在取得地址前退出（退出码 1）。CLI 报告 HTTP 502。请向管理员反馈状态码。'
+    )
+  }
+})
+
+test('quoted paths and rates are opaque, but separate errors remain visible on either stream', async () => {
+  const path = String.raw`"C:\reports\daily HTTP 503 report.txt"`
+  for (const [line, expected] of [
+    [path, /未识别错误类型/],
+    [String.raw`'C:\Program Files\logs\certificate validation failed.txt'`, /未识别错误类型/],
+    ['HTTP 500 ms/request', /未识别错误类型/],
+    ['HTTP 504 seconds/operation', /未识别错误类型/],
+    [`${path} HTTP 502 Bad Gateway`, /HTTP 502/],
+    [`HTTP 500 ms/request; ${path} request timed out`, /CLI 报告超时/],
+    [`HTTP 429 Too Many Requests ${path}`, /HTTP 429/]
+  ]) {
+    for (const stream of ['stdout', 'stderr']) {
+      const { child, tunnel } = simulated()
+      await tunnel.start()
+      for (const chunk of stream === 'stdout' ? [line, '\n'] : [...line]) {
+        child[stream].emit('data', chunk)
+      }
+      child.emit('close', 1)
+      assert.match(tunnel.status().state, expected)
+      assert.doesNotMatch(tunnel.status().state, /reports|HTTP 50[034]/)
+    }
+  }
+})
+
+test('a cut is neither a status terminator nor the start of a fresh diagnostic', async () => {
+  for (let padding = 487; padding <= 515; padding++) {
+    const line = `${'x'.repeat(padding)} HTTP 500 ms ${'x'.repeat(600)}`
+    for (const stream of ['stdout', 'stderr']) {
+      const { child, tunnel } = simulated()
+      await tunnel.start()
+      const chunks = stream === 'stdout' ? [`${line}\n`] : [line.slice(0, 510), line.slice(510)]
+      for (const chunk of chunks) {
+        child[stream].emit('data', chunk)
+      }
+      child.emit('exit', 1)
+      child[stream].emit('end')
+      child.emit('close', 1)
+      assert.match(tunnel.status().state, /未识别错误类型/)
+    }
+  }
+  const { child, tunnel } = simulated()
+  await tunnel.start()
+  child.stderr.emit('data', `"C:\\reports\\${'x'.repeat(1100)} HTTP 503 report.txt"`)
+  child.emit('close', 1)
+  assert.match(tunnel.status().state, /未识别错误类型/)
+})

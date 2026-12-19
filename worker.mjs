@@ -1,10 +1,13 @@
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
+import { STATUS_CODES } from 'node:http'
+import { StringDecoder } from 'node:string_decoder'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { existsSync } from 'node:fs'
 import { isAbsolute, join, delimiter } from 'node:path'
 import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
+import { boundedLine, diagnosticFields } from './host-output.mjs'
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
@@ -154,6 +157,79 @@ function diagnostic(text) {
   return null
 }
 
+const systemCodes = new Set([
+  '5',
+  '10013',
+  '10048',
+  '10054',
+  '10060',
+  '10061',
+  '11001',
+  '12002',
+  '12007',
+  '12029',
+  '12175'
+])
+const hresults = new Set([
+  '0x80070005',
+  '0x80072ee2',
+  '0x80072ee7',
+  '0x80072efd',
+  '0x80072f8f',
+  '0x800b0109'
+])
+
+function hostDiagnostic(text) {
+  const line = diagnosticFields(text)
+  const known = diagnostic(line)
+  const message = line.replace(/^(?:error|(?:System\.Net\.Http\.)?HttpRequestException):\s*/i, '')
+  const http =
+    /(?:^|\s)(?:HTTP(?:\/(?:1\.[01]|[23](?:\.0)?))?\s+|(?:HTTP status(?: code)?|response status code does not indicate success)(?:\s+|[:=]\s*))([45]\d{2})(?=\s|:\s|\.$|$)/i.exec(
+      message
+    )
+  if (http && STATUS_CODES[http[1]]) {
+    const code = Number(http[1])
+    return `CLI 报告 HTTP ${code}。${known ?? '请向管理员反馈状态码。'}`
+  }
+  const system =
+    /(?:^|\s)(?:Win32|Windows|system|socket|WinHTTP) error(?: code)?(?:\s+|[:=]\s*)(\d{1,5})(?=\s|:\s|\.$|$)/i.exec(
+      message
+    )
+  const exception =
+    /(?:^|\s)(?:System\.(?:Net\.Sockets|ComponentModel)\.)?(?:SocketException|Win32Exception) \((\d{1,5})\)(?=:\s|$)/i.exec(
+      message
+    )
+  const code = system?.[1] ?? exception?.[1]
+  const advice = known ?? '请向管理员反馈此代码。'
+  if (systemCodes.has(code)) {
+    return `CLI 报告系统错误码 ${Number(code)}。${advice}`
+  }
+  const hresult = /(?:^|\s)HRESULT(?:\s+|[:=]\s*)(0x[\da-f]{8})(?=\s|:\s|\.$|$)/i
+    .exec(message)?.[1]
+    .toLowerCase()
+  if (hresults.has(hresult)) {
+    return `CLI 报告 HRESULT ${hresult}。${advice}`
+  }
+  if (known) {
+    return known
+  }
+  if (
+    /\b(?:certificate (?:validation failed|has expired|verify failed|is invalid)|the remote certificate (?:was rejected|is invalid)|untrustedroot|cert_has_expired)\b|证书(?:验证失败|已过期|不受信任)/i.test(
+      line
+    )
+  ) {
+    return 'CLI 报告证书验证错误，请联系管理员。'
+  }
+  if (
+    /\b(?:(?:request|connection|operation) (?:has )?timed out|TimeoutException|ETIMEDOUT|(?:request|connection) timeout (?:expired|exceeded))\b|(?:请求|连接|操作)超时/i.test(
+      line
+    )
+  ) {
+    return 'CLI 报告超时，原因未知。'
+  }
+  return null
+}
+
 function exitReason(code, signal) {
   if (Number.isInteger(code)) {
     return `退出码 ${code}`
@@ -278,8 +354,9 @@ export function controller(
         if (session.stopping) {
           state = '已停止'
         } else {
+          const fallback = session.hasOutput ? '有输出，但未识别错误类型' : '未收到有效输出'
           fail(
-            `devtunnel host 在${session.phase}退出（${session.exited}）。${session.reason ?? '原因未知，请核对官方 CLI 版本；若反复退出，请报告阶段和退出状态。'}`
+            `devtunnel host 在${session.phase}退出（${session.exited}）。${session.reason ?? `${fallback}，原因未知。`}`
           )
         }
       })
@@ -296,10 +373,15 @@ export function controller(
         }
       }, 45000)
       for (const stream of [child.stdout, child.stderr]) {
+        const decoder = new StringDecoder('utf8')
         let tail = ''
-        tails.push(() => diagnostic(tail))
+        tails.push(() => hostDiagnostic(stripVTControlCharacters(tail).trim()))
         function consume(line) {
-          session.reason ??= diagnostic(line)
+          const text = stripVTControlCharacters(line).trim()
+          if (/[^\p{C}\s\uFFFD]/u.test(text)) {
+            session.hasOutput = true
+            session.reason ??= hostDiagnostic(text)
+          }
           if (session.host || session.exited) {
             return
           }
@@ -313,6 +395,7 @@ export function controller(
           }
         }
         function finish() {
+          tail = boundedLine(tail, decoder.end())
           if (tail && running === session && !session.stopping) {
             consume(tail)
           }
@@ -324,11 +407,14 @@ export function controller(
           if (session.stopping || running !== session) {
             return
           }
-          const lines = (tail + chunk.toString()).split(/[\r\n]/)
-          tail = lines.pop().slice(-1024)
-          for (const line of lines) {
-            consume(line)
+          const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+          let start = 0
+          for (const newline of text.matchAll(/[\r\n]/g)) {
+            consume(boundedLine(tail, text.slice(start, newline.index)))
+            tail = ''
+            start = newline.index + 1
           }
+          tail = boundedLine(tail, text.slice(start))
         })
       }
     } catch {
