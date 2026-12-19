@@ -25,11 +25,15 @@ async function cli(args) {
   return stripVTControlCharacters(stdout).trim()
 }
 
-export function connectPayload(offer, host, token) {
-  const [label, cluster] = host.split('.')
-  const id = label.slice(0, -offer.port.length - 1)
+export function connectPayload(offer, host, token, expectedTunnel) {
+  const [label, clusterFromHost] = host.split('.')
+  const [id, cluster = clusterFromHost] = expectedTunnel
+    ? expectedTunnel.split('.')
+    : [label.slice(0, -offer.port.length - 1), clusterFromHost]
   if (
     tunnelHost(`https://${host}`, offer.port) !== host ||
+    !id ||
+    cluster !== clusterFromHost ||
     !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)
   ) {
     throw new Error('Invalid tunnel')
@@ -55,6 +59,44 @@ export function connectPayload(offer, host, token) {
     mobile: { v: 2, scope: 'mobile', endpoint: `wss://${host}`, ...pair },
     token
   })}`
+}
+
+export function tunnelTarget(line) {
+  const text = stripVTControlCharacters(line).trim()
+  const match =
+    /\bReady to accept connections for tunnel:\s*([a-z0-9][a-z0-9-]{0,62}\.[a-z0-9]{1,32})\b/i.exec(
+      text
+    )
+  return match ? match[1] : null
+}
+
+export function extractToken(output) {
+  const text = stripVTControlCharacters(String(output ?? '')).trim()
+  if (/^[\w-]+\.[\w-]+\.[\w-]+$/.test(text)) {
+    return text
+  }
+  const jsonStart = text.indexOf('{')
+  const jsonEnd = text.lastIndexOf('}')
+  if (jsonStart !== -1 && jsonEnd > jsonStart) {
+    try {
+      const parsed = JSON.parse(text.slice(jsonStart, jsonEnd + 1))
+      if (
+        typeof parsed?.token === 'string' &&
+        /^[\w-]+\.[\w-]+\.[\w-]+$/.test(parsed.token.trim())
+      ) {
+        return parsed.token.trim()
+      }
+    } catch {
+      // Fall back to text lines.
+    }
+  }
+  for (const line of text.split(/\r?\n/)) {
+    const match = /^\s*Token:\s*([\w-]+\.[\w-]+\.[\w-]+)\s*$/i.exec(line)
+    if (match) {
+      return match[1]
+    }
+  }
+  throw new Error('Invalid tunnel token output')
 }
 
 function executable(name) {
@@ -153,6 +195,9 @@ function diagnostic(text) {
   }
   if (/\b(?:address already in use|EADDRINUSE)\b/i.test(line)) {
     return '地址已被占用，请检查是否有重复的转发进程。'
+  }
+  if (/\b(?:rate limit exceeded|too many tunnels|tunnel limit)\b/i.test(line)) {
+    return '账号隧道配额已满（Rate limit exceeded），请先运行 devtunnel list 并删除闲置隧道。'
   }
   return null
 }
@@ -272,7 +317,9 @@ export function controller(
     }
     clearTimeout(session.timer)
     session.ready?.()
+    session.readyTunnel?.()
     session.host = null
+    session.tunnelId = null
     session.stopping = true
     if (session.child) {
       state = '正在停止'
@@ -298,6 +345,9 @@ export function controller(
     session.started = new Promise((resolve) => {
       session.ready = resolve
     })
+    session.tunnelReady = new Promise((resolve) => {
+      session.readyTunnel = resolve
+    })
     running = session
     state = '正在读取本机配对'
     try {
@@ -314,7 +364,9 @@ export function controller(
         }
         clearTimeout(session.timer)
         session.host = null
+        session.tunnelId = null
         session.ready()
+        session.readyTunnel()
         fail(
           `devtunnel host ${session.phase}进程错误：${error.code === 'ENOENT' ? '找不到 CLI，请检查 PATH。' : '原因未知，请检查 CLI 是否可运行。'}`
         )
@@ -349,6 +401,7 @@ export function controller(
           finish()
         }
         session.ready()
+        session.readyTunnel()
         session.finish?.()
         running = undefined
         if (session.stopping) {
@@ -382,7 +435,17 @@ export function controller(
             session.hasOutput = true
             session.reason ??= hostDiagnostic(text)
           }
-          if (session.host || session.exited) {
+          if (session.exited) {
+            return
+          }
+          if (!session.tunnelId) {
+            const target = tunnelTarget(line)
+            if (target) {
+              session.tunnelId = target
+              session.readyTunnel()
+            }
+          }
+          if (session.host) {
             return
           }
           const host = tunnelHost(line, port)
@@ -419,6 +482,7 @@ export function controller(
       }
     } catch {
       session.ready()
+      session.readyTunnel()
       if (running === session) {
         running = undefined
         fail(
@@ -529,14 +593,29 @@ export function controller(
       if (!session.host || running !== session) {
         return { error: state }
       }
+      if (!session.tunnelId) {
+        let waitTimer
+        await Promise.race([
+          session.tunnelReady,
+          new Promise((resolve) => {
+            waitTimer = setTimeout(resolve, 3000)
+          })
+        ])
+        clearTimeout(waitTimer)
+      }
+      if (!session.host || running !== session) {
+        return { error: state }
+      }
       const host = session.host
       const [label, cluster] = host.split('.')
-      const id = label.slice(0, -session.port.length - 1)
+      const fallbackTarget = `${label.slice(0, -session.port.length - 1)}.${cluster}`
+      const target = session.tunnelId ?? fallbackTarget
       let token
       session.phase = '获取连接口令时'
       state = '正在获取连接口令'
+      let raw
       try {
-        token = await run(['token', `${id}.${cluster}`, '--scopes', 'connect'])
+        raw = await run(['token', target, '--scopes', 'connect', '--json'])
       } catch (error) {
         return {
           error:
@@ -547,6 +626,11 @@ export function controller(
       if (running !== session || !session.host) {
         return { error: '隧道已停止' }
       }
+      try {
+        token = extractToken(raw)
+      } catch {
+        return { error: '无法解析连接口令输出，请核对官方 CLI 版本与授权。' }
+      }
       session.phase = '复核端口时'
       state = '正在复核本机配对和端口'
       const offer = localOffer(await read())
@@ -555,7 +639,7 @@ export function controller(
       }
       let text
       try {
-        text = connectPayload(offer, host, token)
+        text = connectPayload(offer, host, token, target)
       } catch {
         return { error: '无法核对口令的隧道、权限或有效期。请检查官方 CLI 版本和组织策略。' }
       }
