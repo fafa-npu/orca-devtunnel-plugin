@@ -54,7 +54,7 @@ async function cli(args) {
   return stripVTControlCharacters(stdout).trim()
 }
 
-export function connectPayload(offer, host, token, expectedTunnel) {
+export function connectTokenClaims(offer, host, token, expectedTunnel) {
   const [label, clusterFromHost] = host.split('.')
   const [id, cluster = clusterFromHost] = expectedTunnel
     ? expectedTunnel.split('.')
@@ -82,6 +82,11 @@ export function connectPayload(offer, host, token, expectedTunnel) {
   ) {
     throw new Error('Invalid tunnel scope')
   }
+  return claims
+}
+
+export function connectPayload(offer, host, token, expectedTunnel) {
+  connectTokenClaims(offer, host, token, expectedTunnel)
   const { port: _port, ...pair } = offer
   return `orca-devtunnel:v2:${JSON.stringify({
     computer,
@@ -368,7 +373,8 @@ export function controller(
       defaultTunnelName: suggestedTunnelName,
       namedTunnel: running?.named ?? null,
       tunnelUrl: host ? `https://${host}` : null,
-      tunnelId
+      tunnelId,
+      tokenExpiresAt: host ? (running.tokenExpiresAt ?? null) : null
     }
   }
   function fail(message) {
@@ -403,6 +409,7 @@ export function controller(
     session.readyTunnel?.()
     session.host = null
     session.tunnelId = null
+    session.tokenExpiresAt = null
     session.stopping = true
     if (session.child) {
       state = '正在停止…'
@@ -444,7 +451,8 @@ export function controller(
       id: randomUUID(),
       phase: '建立连接时',
       named: tunnelName,
-      tunnelId: initialTunnelId
+      tunnelId: initialTunnelId,
+      tokenExpiresAt: null
     }
     session.started = new Promise((resolve) => {
       session.ready = resolve
@@ -473,6 +481,7 @@ export function controller(
         clearTimeout(session.timer)
         session.host = null
         session.tunnelId = null
+        session.tokenExpiresAt = null
         session.ready()
         session.readyTunnel()
         fail(
@@ -493,6 +502,7 @@ export function controller(
         clearTimeout(session.timer)
         session.exited = exitReason(code, signal)
         session.host = null
+        session.tokenExpiresAt = null
         if (!session.stopping && !failure) {
           state = `远程连接在${session.phase}中断（${session.exited}），正在检查原因…`
           session.closed = new Promise((resolve) => {
@@ -622,12 +632,13 @@ export function controller(
       if (running !== session || !session.host || session.port !== offer.port) {
         return { error: '隧道或端口已变化，请重新开启。', transient: true }
       }
-      const { size, data } = qr.create(payload(offer, session.host, config), {
+      const text = payload(offer, session.host, config)
+      const { size, data } = qr.create(text, {
         errorCorrectionLevel: 'M'
       }).modules
       session.phase = '生成配对码后'
       state = runningState(session)
-      return { size, bits: data.join(''), sessionId: session.id }
+      return { size, bits: data.join(''), sessionId: session.id, pairingCode: text }
     } catch {
       return { error: '请检查本机配对及两个 ID（均须为非零 GUID）。', transient: true }
     }
@@ -696,6 +707,58 @@ export function controller(
     }
     return null
   }
+  async function mintConnectQr(session, target) {
+    const host = session.host
+    session.phase = '获取连接口令时'
+    let raw
+    try {
+      raw = await run(['token', target, '--scopes', 'connect', '--json'])
+    } catch (error) {
+      return {
+        error:
+          diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+          '获取连接口令失败，原因未知，请核对 Dev Tunnels 版本与授权。'
+      }
+    }
+    if (running !== session || !session.host) {
+      return { error: '连接已停止' }
+    }
+    let token
+    try {
+      token = extractToken(raw)
+    } catch {
+      return { error: '无法解析连接口令输出，请核对 Dev Tunnels 版本与授权。' }
+    }
+    session.phase = '核对本机端口时'
+    const offer = localOffer(await read())
+    if (running !== session || host !== session.host || session.port !== offer.port) {
+      return { error: '本机端口或连接已变化，请停止后重试。' }
+    }
+    let claims
+    let text
+    try {
+      claims = connectTokenClaims(offer, host, token, target)
+      text = connectPayload(offer, host, token, target)
+    } catch {
+      return { error: '无法核对口令的隧道、权限或有效期，请检查组织策略。' }
+    }
+    const tokenExpiresAt = claims.exp * 1000
+    try {
+      const { size, data } = qr.create(text, { errorCorrectionLevel: 'L' }).modules
+      session.tokenExpiresAt = tokenExpiresAt
+      session.phase = '生成配对码后'
+      state = runningState(session)
+      return {
+        sessionId: session.id,
+        size,
+        bits: data.join(''),
+        pairingCode: text,
+        tokenExpiresAt
+      }
+    } catch {
+      return { error: '连接信息过长，无法安全生成二维码。' }
+    }
+  }
   async function connect(input = {}) {
     const stopAndSwitch = !!input?.stopAndSwitch
     if (running && running.named) {
@@ -741,45 +804,7 @@ export function controller(
       const [label, cluster] = host.split('.')
       const fallbackTarget = `${label.slice(0, -session.port.length - 1)}.${cluster}`
       const target = session.tunnelId ?? fallbackTarget
-      let token
-      session.phase = '获取连接口令时'
-      let raw
-      try {
-        raw = await run(['token', target, '--scopes', 'connect', '--json'])
-      } catch (error) {
-        return {
-          error:
-            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-            '获取连接口令失败，原因未知，请核对 Dev Tunnels 版本与授权。'
-        }
-      }
-      if (running !== session || !session.host) {
-        return { error: '连接已停止' }
-      }
-      try {
-        token = extractToken(raw)
-      } catch {
-        return { error: '无法解析连接口令输出，请核对 Dev Tunnels 版本与授权。' }
-      }
-      session.phase = '核对本机端口时'
-      const offer = localOffer(await read())
-      if (running !== session || host !== session.host || session.port !== offer.port) {
-        return { error: '本机端口或连接已变化，请停止后重试。' }
-      }
-      let text
-      try {
-        text = connectPayload(offer, host, token, target)
-      } catch {
-        return { error: '无法核对口令的隧道、权限或有效期，请检查组织策略。' }
-      }
-      try {
-        const { size, data } = qr.create(text, { errorCorrectionLevel: 'L' }).modules
-        session.phase = '生成配对码后'
-        state = runningState(session)
-        return { size, bits: data.join(''), sessionId: session.id }
-      } catch {
-        return { error: '连接信息过长，无法安全生成二维码。' }
-      }
+      return await mintConnectQr(session, target)
     } catch {
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
     }
@@ -922,20 +947,13 @@ export function controller(
         state = runningState(session)
         return base
       }
-      session.phase = '核对本机端口时'
-      const offer = localOffer(await read())
-      if (running !== session || host !== session.host || session.port !== offer.port) {
-        return { error: '本机端口或连接已变化，请停止后重试。' }
+      const qrResult = await mintConnectQr(session, target)
+      if (qrResult.error) {
+        return qrResult
       }
-      const text = payload(offer, host, null)
-      const { size, data } = qr.create(text, { errorCorrectionLevel: 'M' }).modules
-      session.phase = '生成配对码后'
-      state = runningState(session)
       return {
         ...base,
-        size,
-        bits: data.join(''),
-        pairingUrl: text
+        ...qrResult
       }
     } catch {
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }

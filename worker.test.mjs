@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import {
   connectPayload,
+  connectTokenClaims,
   controller,
   defaultTunnelName,
   extractToken,
@@ -85,10 +86,21 @@ test('one click only mints connect for the private process and refuses wider or 
   assert.equal((await tunnel.connect()).login, true)
   assert.equal(starts, 0)
   loggedIn = true
+  const expectedExpMs = 4102444800 * 1000
+  assert.equal(connectTokenClaims(offer, host, token()).exp * 1000, expectedExpMs)
   for (let n = 0; n < 2; n++) {
     const code = await tunnel.connect()
     assert.equal(code.bits.length, code.size ** 2)
-    assert.deepEqual(Object.keys(code).sort(), ['bits', 'sessionId', 'size'])
+    assert.deepEqual(Object.keys(code).sort(), [
+      'bits',
+      'pairingCode',
+      'sessionId',
+      'size',
+      'tokenExpiresAt'
+    ])
+    assert.ok(code.pairingCode.startsWith('orca-devtunnel:v2:'))
+    assert.equal(code.tokenExpiresAt, expectedExpMs)
+    assert.equal(tunnel.status().tokenExpiresAt, expectedExpMs)
   }
   assert.equal(starts, 1)
   tunnel.stop()
@@ -551,10 +563,12 @@ test('recognizes tunnel quota rate limit exceeded error', async () => {
   assert.match(tunnel.status().state, /配额已满/)
 })
 
-test('named tunnel creates private tunnel when show returns not found, adds port, hosts name, and generates standard pairing QR', async () => {
+test('named tunnel creates private tunnel when show returns not found, adds port, hosts name, and mints 24h connect token QR', async () => {
   const name = 'orca-my-desktop'
   const namedHost = 'abc12345-6768.asse.devtunnels.ms'
   const fullId = `${name}.asse`
+  const expSec = 4102444800
+  const namedJwt = token({ tunnelId: name, clusterId: 'asse', exp: expSec })
   const cliCalls = []
   let launchArgs = null
   let kills = 0
@@ -593,6 +607,9 @@ test('named tunnel creates private tunnel when show returns not found, adds port
       if (args[0] === 'port') {
         return JSON.stringify({ portNumber: 6768, protocol: 'http' })
       }
+      if (args[0] === 'token') {
+        return JSON.stringify({ tunneldId: fullId, scope: 'connect', token: namedJwt })
+      }
       throw new Error(`Unexpected CLI args: ${args.join(' ')}`)
     }
   )
@@ -601,14 +618,20 @@ test('named tunnel creates private tunnel when show returns not found, adds port
     ['user', 'show'],
     ['show', name, '--json'],
     ['create', name, '--expiration', '30d', '--json'],
-    ['port', 'create', name, '-p', '6768', '--protocol', 'http', '--json']
+    ['port', 'create', name, '-p', '6768', '--protocol', 'http', '--json'],
+    ['token', fullId, '--scopes', 'connect', '--json']
   ])
   assert.deepEqual(launchArgs, ['6768', name])
   assert.equal(code.tunnelUrl, `https://${namedHost}`)
   assert.equal(code.tunnelId, fullId)
+  assert.equal(code.namedTunnel, name)
+  assert.equal(code.tokenExpiresAt, expSec * 1000)
 
-  const expectedQr = qr.create(payload(localOffer(result()), namedHost, null), {
-    errorCorrectionLevel: 'M'
+  const expectedPayload = connectPayload(localOffer(result()), namedHost, namedJwt, fullId)
+  assert.equal(code.pairingCode, expectedPayload)
+  assert.ok(code.pairingCode.startsWith('orca-devtunnel:v2:'))
+  const expectedQr = qr.create(expectedPayload, {
+    errorCorrectionLevel: 'L'
   }).modules
   assert.equal(code.size, expectedQr.size)
   assert.equal(code.bits, expectedQr.data.join(''))
@@ -618,6 +641,7 @@ test('named tunnel creates private tunnel when show returns not found, adds port
   assert.equal(st.namedTunnel, name)
   assert.equal(st.tunnelUrl, `https://${namedHost}`)
   assert.equal(st.tunnelId, fullId)
+  assert.equal(st.tokenExpiresAt, expSec * 1000)
 
   // stop() only kills devtunnel host, never deletes the named tunnel
   tunnel.stop()
@@ -629,14 +653,20 @@ test('named tunnel creates private tunnel when show returns not found, adds port
   assert.equal(tunnel.status().active, false)
   assert.equal(tunnel.status().tunnelUrl, null)
   assert.equal(tunnel.status().tunnelId, null)
+  assert.equal(tunnel.status().tokenExpiresAt, null)
 })
 
-test('named tunnel reuses existing tunnel and configured port without duplicate create or port create', async () => {
+test('named tunnel reuses running host without respawning and refreshes 24h tokenExpiresAt', async () => {
   const name = 'orca-stable-box'
   const namedHost = 'fixed999-6768.use.devtunnels.ms'
   const fullId = `${name}.use`
   const cliCalls = []
   let starts = 0
+  let tokenCount = 0
+  const exp1 = 4102444800
+  const exp2 = 4102531200
+  const jwt1 = token({ tunnelId: name, clusterId: 'use', exp: exp1 })
+  const jwt2 = token({ tunnelId: name, clusterId: 'use', exp: exp2 })
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
@@ -669,6 +699,10 @@ test('named tunnel reuses existing tunnel and configured port without duplicate 
           }
         })
       }
+      if (args[0] === 'token') {
+        tokenCount++
+        return JSON.stringify({ token: tokenCount === 1 ? jwt1 : jwt2 })
+      }
       throw new Error(`Unexpected CLI call: ${args.join(' ')}`)
     }
   )
@@ -676,23 +710,34 @@ test('named tunnel reuses existing tunnel and configured port without duplicate 
   assert.ok(first.bits)
   assert.equal(first.tunnelUrl, `https://${namedHost}`)
   assert.equal(first.tunnelId, fullId)
+  assert.equal(first.tokenExpiresAt, exp1 * 1000)
+  assert.equal(first.pairingCode, connectPayload(localOffer(result()), namedHost, jwt1, fullId))
+  assert.equal(tunnel.status().tokenExpiresAt, exp1 * 1000)
   assert.equal(starts, 1)
   assert.deepEqual(cliCalls, [
     ['user', 'show'],
-    ['show', name, '--json']
+    ['show', name, '--json'],
+    ['token', fullId, '--scopes', 'connect', '--json']
   ])
 
-  // Calling connectNamed again for the same active tunnel reuses the running host process without re-checking CLI
-  const second = await tunnel.connectNamed({ name })
+  // Calling connectNamed again reuses the running host process and mints a refreshed token
+  const second = await tunnel.connectNamed({ name, showQr: true })
   assert.ok(second.bits)
   assert.equal(second.sessionId, first.sessionId)
-  assert.equal(second.pairingUrl, payload(localOffer(result()), namedHost, null))
+  assert.equal(second.tokenExpiresAt, exp2 * 1000)
+  assert.equal(second.pairingCode, connectPayload(localOffer(result()), namedHost, jwt2, fullId))
+  assert.equal(tunnel.status().tokenExpiresAt, exp2 * 1000)
   assert.equal(starts, 1)
-  assert.equal(cliCalls.length, 2)
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', name, '--json'],
+    ['token', fullId, '--scopes', 'connect', '--json'],
+    ['token', fullId, '--scopes', 'connect', '--json']
+  ])
   tunnel.stop()
 })
 
-test('named tunnel handles CLI welcome/upgrade banner before JSON in show and create', async () => {
+test('named tunnel handles CLI welcome/upgrade banner before JSON in show, create, and token', async () => {
   const banner = 'Welcome to dev tunnels!\r\nYou are using an older version of devtunnel.\r\n'
   assert.deepEqual(parseCliJson(`${banner}{"ok":true}`), { ok: true })
   assert.throws(() => parseCliJson('no json here'))
@@ -700,6 +745,7 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show and cr
   const name = 'orca-banner-test'
   const namedHost = 'bann1234-6768.asse.devtunnels.ms'
   const fullId = `${name}.asse`
+  const bannerJwt = token({ tunnelId: name, clusterId: 'asse', exp: 4102444800 })
   const cliCalls = []
   let showReturnsFound = false
   const makeChild = () =>
@@ -744,25 +790,32 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show and cr
       if (args[0] === 'port') {
         return `${banner}${JSON.stringify({ portNumber: 6768, protocol: 'http' })}`
       }
+      if (args[0] === 'token') {
+        return `${banner}${JSON.stringify({ tunneldId: fullId, scope: 'connect', token: bannerJwt })}`
+      }
       throw new Error(`Unexpected: ${args.join(' ')}`)
     }
   )
 
-  // Path 1: banner before create JSON
+  // Path 1: banner before create + port + token JSON
   const created = await tunnel.connectNamed(name)
   assert.ok(created.bits)
   assert.equal(created.tunnelId, fullId)
+  assert.ok(created.pairingCode.startsWith('orca-devtunnel:v2:'))
+  assert.equal(created.tokenExpiresAt, 4102444800 * 1000)
   tunnel.stop()
 
-  // Path 2: banner before show JSON (reuses existing tunnel without create/port create)
+  // Path 2: banner before show + token JSON (reuses existing tunnel without create/port create)
   showReturnsFound = true
   cliCalls.length = 0
   const reused = await tunnel.connectNamed(name)
   assert.ok(reused.bits)
   assert.equal(reused.tunnelId, fullId)
+  assert.equal(reused.tokenExpiresAt, 4102444800 * 1000)
   assert.deepEqual(cliCalls, [
     ['user', 'show'],
-    ['show', name, '--json']
+    ['show', name, '--json'],
+    ['token', fullId, '--scopes', 'connect', '--json']
   ])
   tunnel.stop()
 })
@@ -852,11 +905,14 @@ test('named tunnel rejects invalid tunnel names, anonymous tunnels, and non-404 
   assert.equal(anonTunnel.status().active, false)
 })
 
-test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and statusKind/mode stay accurate', async () => {
+test('startNamed starts quietly without token or QR, connectNamed mints pairingCode & tokenExpiresAt, and statusKind/mode stay accurate', async () => {
   const name = 'orca-quiet-day2'
   const namedHost = 'quiet777-6768.asse.devtunnels.ms'
   const fullId = `${name}.asse`
+  const expSec = 4102444800
+  const quietJwt = token({ tunnelId: name, clusterId: 'asse', exp: expSec })
   let starts = 0
+  const cliCalls = []
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
@@ -876,6 +932,7 @@ test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and
       return child
     },
     async (args) => {
+      cliCalls.push(args)
       if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') {
         return JSON.stringify({
@@ -886,6 +943,9 @@ test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and
           }
         })
       }
+      if (args[0] === 'token') {
+        return JSON.stringify({ token: quietJwt })
+      }
       throw new Error(`Unexpected: ${args.join(' ')}`)
     }
   )
@@ -893,26 +953,35 @@ test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and
   assert.equal(tunnel.status().statusKind, 'stopped')
   assert.equal(tunnel.status().mode, null)
   assert.equal(tunnel.status().state, '未开启')
+  assert.equal(tunnel.status().tokenExpiresAt, null)
 
   const started = await tunnel.startNamed({ name })
   assert.equal(started.namedTunnel, name)
   assert.equal(started.tunnelUrl, `https://${namedHost}`)
   assert.equal(started.tunnelId, fullId)
   assert.equal('bits' in started, false)
-  assert.equal('pairingUrl' in started, false)
+  assert.equal('pairingCode' in started, false)
+  assert.equal('tokenExpiresAt' in started, false)
   assert.equal(starts, 1)
+  assert.equal(
+    cliCalls.some((args) => args[0] === 'token'),
+    false
+  )
 
   const st = tunnel.status()
   assert.equal(st.statusKind, 'running')
   assert.equal(st.mode, 'named')
   assert.equal(st.state, '运行中')
+  assert.equal(st.tokenExpiresAt, null)
 
-  // Day-1 / on-demand QR reuses running named tunnel and includes pairingUrl
+  // On-demand QR reuses running named tunnel and mints 24h connect token
   const qrResult = await tunnel.connectNamed({ name, showQr: true })
   assert.equal(starts, 1)
   assert.equal(qrResult.sessionId, started.sessionId)
   assert.ok(qrResult.bits && qrResult.size > 21)
-  assert.equal(qrResult.pairingUrl, payload(localOffer(result()), namedHost, null))
+  assert.equal(qrResult.pairingCode, connectPayload(localOffer(result()), namedHost, quietJwt, fullId))
+  assert.equal(qrResult.tokenExpiresAt, expSec * 1000)
+  assert.equal(tunnel.status().tokenExpiresAt, expSec * 1000)
 
   // Pre-flight invalid name must NOT poison the healthy running tunnel
   const badName = await tunnel.connectNamed({ name: 'BAD NAME!' })
@@ -932,6 +1001,7 @@ test('startNamed starts quietly without QR, connectNamed returns pairingUrl, and
   assert.equal(tunnel.status().statusKind, 'stopped')
   assert.equal(tunnel.status().mode, null)
   assert.equal(tunnel.status().state, '未开启')
+  assert.equal(tunnel.status().tokenExpiresAt, null)
 })
 
 test('stopAndSwitch cleanly switches between named and ephemeral modes, and login reports neutral resume state', async () => {
@@ -940,6 +1010,7 @@ test('stopAndSwitch cleanly switches between named and ephemeral modes, and logi
   const ephemHost = 'ep222222-6768.use.devtunnels.ms'
   const ephemTarget = 'ep222222.use'
   const ephemJwt = token({ tunnelId: 'ep222222', clusterId: 'use' })
+  const namedJwt = token({ tunnelId: name, clusterId: 'use' })
   let killed = 0
   const tunnel = controller(
     async () => result(),
@@ -976,7 +1047,9 @@ test('stopAndSwitch cleanly switches between named and ephemeral modes, and logi
           }
         })
       }
-      if (args[0] === 'token') return JSON.stringify({ token: ephemJwt })
+      if (args[0] === 'token') {
+        return JSON.stringify({ token: args[1] === ephemTarget ? ephemJwt : namedJwt })
+      }
       throw new Error(`Unexpected: ${args.join(' ')}`)
     }
   )
@@ -999,9 +1072,14 @@ test('stopAndSwitch cleanly switches between named and ephemeral modes, and logi
   assert.equal(tunnel.status().statusKind, 'running')
   assert.equal(tunnel.status().state, '运行中（临时连接）')
 
-  // Switch back to named with stopAndSwitch
-  const backRes = await tunnel.startNamed({ name, stopAndSwitch: true })
+  // Switch back to named with stopAndSwitch and verify symmetric conflict guard
+  const conflict = await tunnel.connectNamed({ name })
+  assert.match(conflict.error, /临时连接/)
+  assert.equal(tunnel.status().mode, 'ephemeral')
+
+  const backRes = await tunnel.connectNamed({ name, showQr: true, stopAndSwitch: true })
   assert.ok(backRes.sessionId)
+  assert.ok(backRes.pairingCode.startsWith('orca-devtunnel:v2:'))
   assert.equal(killed, 2)
   assert.equal(tunnel.status().mode, 'named')
   assert.equal(tunnel.status().statusKind, 'running')
