@@ -1,259 +1,1644 @@
 <!doctype html>
 <html lang="zh-CN">
-  <meta charset="utf-8" />
-  <style>
-    body {
-      --gutter: 12px;
-      margin: 0;
-      padding: var(--gutter);
-      font:
-        13px/1.55 system-ui,
-        sans-serif;
-      color: var(--orca-foreground);
-      background: var(--orca-background);
-      overflow-wrap: anywhere;
-    }
-    h2 {
-      font: inherit;
-      font-weight: 600;
-      margin: 0 0 8px;
-    }
-    section {
-      border-top: 1px solid var(--orca-border);
-      margin-top: 14px;
-      padding-top: 12px;
-    }
-    p {
-      color: var(--orca-muted-foreground);
-      margin: 6px 0 10px;
-    }
-    input,
-    button {
-      box-sizing: border-box;
-      font: inherit;
-      color: inherit;
-      border: 1px solid var(--orca-border);
-      border-radius: 6px;
-      padding: 6px 8px;
-      background: var(--orca-secondary);
-    }
-    input {
-      display: block;
-      width: 100%;
-      margin: 3px 0 8px;
-      background: var(--orca-background);
-    }
-    button {
-      cursor: pointer;
-      margin: 2px 0;
-    }
-    button:disabled {
-      opacity: 0.55;
-      cursor: default;
-    }
-    #frame {
-      margin-inline: calc(-1 * var(--gutter));
-    }
-    canvas:not([hidden]) {
-      display: block;
-      margin-inline: auto;
-      image-rendering: pixelated;
-    }
-  </style>
-  <h2>本机 · Microsoft Dev Tunnel</h2>
-  <strong id="computer"></strong>
-  <div id="state" role="status">读取状态…</div>
-  <p>
-    启动将请求本机手机配对，原版 Orca
-    可能同时开放局域网监听。仅在已获许可的网络使用。停止后临时地址可能失效。
-  </p>
-  <button id="connect" disabled>连接手机</button>
-  <button id="stop" disabled>停止</button>
-  <div role="alert" id="error"></div>
-  <button id="login" hidden>登录微软并继续</button>
-  <p id="notice" hidden>当前未显示二维码。点「连接手机」重新出码，旧模式请重新生成对应的码。</p>
-  <p>在自己的 iPhone 上扫码。已配对时在原电脑页点「扫码恢复」。第 6 版及更早需升级或用旧模式。</p>
-  <section id="display" hidden>
-    <strong id="owner"></strong>
-    <p>此码授予本机访问权限。请勿分享或截图。60 秒后隐藏，不代表口令失效或撤销配对。</p>
-    <div id="frame"><canvas id="qr" hidden></canvas></div>
-    <button id="hide" hidden>立即隐藏</button>
-  </section>
-  <details>
-    <summary>旧模式 · 普通码或 Entra 配置码</summary>
-    <button id="start" disabled>启动私有隧道</button>
-    <h2>新版 iOS · 自有 Entra 应用</h2>
-    <p>
-      仅填已批准的公共客户端。回调 orca-devtunnel://auth，需 Dev Tunnels 委托访问与
-      offline_access。不要输入密码或密钥。
-    </p>
-    <label>应用程序 (Client) ID<input autocomplete="off" id="client" maxlength="36" /></label>
-    <label>目录 (Tenant) ID<input autocomplete="off" id="tenant" maxlength="36" /></label>
-    <button id="configured" disabled>生成配置配对码</button>
-    <p>
-      TestFlight 1.0.0 (3) 不识别配置码。先清除旧隧道覆盖，再扫下面的普通码，按提示手动登录或粘贴
-      connect 口令。
-    </p>
-    <button id="manual" disabled>生成普通配对码</button>
-  </details>
-  <script>
-    const el = (id) => document.getElementById(id)
-    let timer,
-      busy = false,
-      generation = 0,
-      poll = 0,
-      refreshing = false,
-      sessionId = null
-    function clearCode() {
-      clearTimeout(timer)
-      el('qr').width = 0
-      el('qr').style.removeProperty('width')
-      el('display').hidden = true
-      el('qr').hidden = el('hide').hidden = true
-    }
-    function hide() {
-      clearCode()
-      el('notice').hidden = false
-      el('connect').scrollIntoView({ block: 'nearest' })
-    }
-    function fitCode() {
-      const canvas = el('qr')
-      if (document.hidden || canvas.hidden || !canvas.width) return
-      const dpr = window.devicePixelRatio
-      const available = Math.floor(
-        Math.min(el('frame').getBoundingClientRect().width, window.innerHeight) * dpr
-      )
-      const scale = Math.floor(available / canvas.width)
-      // Below two physical pixels per module, use the entire viewport rather than shrink to one.
-      const pixels = scale >= 2 ? scale * canvas.width : available
-      canvas.style.width = `${pixels / dpr}px`
-      canvas.scrollIntoView({ block: 'center' })
-    }
-    function watchScale() {
-      matchMedia(`(resolution: ${window.devicePixelRatio}dppx)`).addEventListener(
-        'change',
-        () => {
-          watchScale()
-          fitCode()
-        },
-        { once: true }
-      )
-    }
-    watchScale()
-    window.addEventListener('resize', fitCode)
-    new ResizeObserver(fitCode).observe(el('frame'))
-    function show({ size, bits }) {
-      const canvas = el('qr')
-      canvas.width = canvas.height = size + 8
-      const ctx = canvas.getContext('2d')
-      ctx.fillStyle = 'white'
-      ctx.fillRect(0, 0, canvas.width, canvas.height)
-      ctx.fillStyle = 'black'
-      for (let i = 0; i < bits.length; i++) {
-        if (bits[i] === '1') ctx.fillRect(4 + (i % size), 4 + Math.floor(i / size), 1, 1)
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>手机远程连接</title>
+    <style>
+      :root {
+        --bg: var(--orca-background, #ffffff);
+        --fg: var(--orca-foreground, #171717);
+        --card: var(--orca-card, #ffffff);
+        --primary: var(--orca-primary, #171717);
+        --primary-fg: var(--orca-primary-foreground, #fafafa);
+        --secondary: var(--orca-secondary, #f4f4f5);
+        --secondary-fg: var(--orca-secondary-foreground, #171717);
+        --muted: var(--orca-muted, #f4f4f5);
+        --muted-fg: var(--orca-muted-foreground, #52525b);
+        --accent: var(--orca-accent, #e9e9ed);
+        --destructive: var(--orca-destructive, #dc2626);
+        --border: var(--orca-border, #e5e7eb);
+        --input-border: var(--orca-input, var(--orca-border, #d4d4d8));
+        --ring: var(--orca-ring, #171717);
+        --font-sans: var(--orca-font-sans, system-ui, -apple-system, 'Segoe UI', sans-serif);
+        --font-mono: var(--orca-font-mono, ui-monospace, Consolas, monospace);
+        --status-ok: #16a34a;
+        --status-warn: #d97706;
+        --status-err: var(--destructive);
+        --status-idle: var(--muted-fg);
       }
-      canvas.hidden = el('hide').hidden = false
-      el('owner').textContent = el('computer').textContent
-      el('notice').hidden = true
-      el('display').hidden = false
-      fitCode()
-      timer = setTimeout(hide, 60000)
-    }
-    async function refresh() {
-      const ticket = ++poll
-      refreshing = true
-      try {
-        const result = await orca.plugin.request('status', {})
-        if (ticket !== poll) return
-        const { active, state, computer, login } = result
-        if (!result.sessionId || result.sessionId !== sessionId) clearCode()
-        sessionId = result.sessionId
-        if (el('state').textContent !== state) el('state').textContent = state
-        el('computer').textContent = computer
-        const pending = busy || result.busy
-        el('login').hidden = pending || !login
-        el('connect').disabled = pending
-        el('start').disabled = pending || active
-        el('stop').disabled = pending || !active
-        el('manual').disabled = el('configured').disabled = pending || !sessionId
-        el('notice').hidden = pending || !sessionId || !el('display').hidden
-        return result
-      } catch {
-        if (ticket !== poll) return
-        clearCode()
-        sessionId = null
-        el('state').textContent = '无法读取插件状态，请检查插件进程'
-      } finally {
-        if (ticket === poll) refreshing = false
-      }
-    }
-    async function run(name, input) {
-      if (busy) return
-      busy = true
-      const id = ++generation
-      poll++
-      refreshing = false
-      clearCode()
-      el('notice').hidden = true
-      el('error').textContent = ''
-      el('login').hidden = true
-      el('connect').disabled = true
-      el('state').textContent = {
-        connect: '正在检查 CLI 和登录状态',
-        login: '正在等待微软登录',
-        stop: '正在停止',
-        start: '正在读取本机配对',
-        code: '正在生成配对码'
-      }[name]
-      el('state').scrollIntoView({ block: 'nearest' })
-      try {
-        let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
-        if (id !== generation || document.hidden) return
-        if (name === 'login' && result.signedIn) {
-          el('state').textContent = '正在检查 CLI 和登录状态'
-          result = await orca.plugin.request('connect', {}, { timeoutMs: 110000 })
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: var(--orca-background, #141416);
+          --fg: var(--orca-foreground, #f4f4f5);
+          --card: var(--orca-card, #1c1c20);
+          --primary: var(--orca-primary, #f4f4f5);
+          --primary-fg: var(--orca-primary-foreground, #141416);
+          --secondary: var(--orca-secondary, #232329);
+          --secondary-fg: var(--orca-secondary-foreground, #f4f4f5);
+          --muted: var(--orca-muted, #232329);
+          --muted-fg: var(--orca-muted-foreground, #a1a1aa);
+          --accent: var(--orca-accent, #2c2c34);
+          --destructive: var(--orca-destructive, #ef4444);
+          --border: var(--orca-border, #2e2e36);
+          --input-border: var(--orca-input, var(--orca-border, #383842));
+          --ring: var(--orca-ring, #d4d4d8);
+          --status-ok: #22c55e;
+          --status-warn: #f59e0b;
         }
-        if (id !== generation || document.hidden) return
-        if (result.bits) {
-          const current = await refresh()
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        padding: 18px 16px 24px;
+        font-family: var(--font-sans);
+        font-size: 13px;
+        line-height: 1.55;
+        color: var(--fg);
+        background: var(--bg);
+        overflow-wrap: anywhere;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      .shell {
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+        max-width: 520px;
+        margin: 0 auto;
+      }
+
+      /* Header */
+      .header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .header-meta {
+        min-width: 0;
+      }
+
+      .title {
+        margin: 0;
+        font-size: 15px;
+        font-weight: 600;
+        line-height: 1.35;
+        letter-spacing: -0.015em;
+        color: var(--fg);
+      }
+
+      .computer {
+        margin-top: 2px;
+        font-size: 13px;
+        line-height: 1.4;
+        color: var(--muted-fg);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .status-indicator {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+        padding-top: 2px;
+        font-size: 13px;
+        line-height: 1.35;
+        color: var(--muted-fg);
+        white-space: nowrap;
+      }
+
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--status-idle);
+        flex-shrink: 0;
+        transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .status-dot[data-kind='running'] {
+        background: var(--status-ok);
+      }
+
+      .status-dot[data-kind='starting'],
+      .status-dot[data-kind='auth_required'] {
+        background: var(--status-warn);
+      }
+
+      .status-dot[data-kind='error'] {
+        background: var(--status-err);
+      }
+
+      .intro {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.6;
+        color: var(--muted-fg);
+      }
+
+      /* Focus rings */
+      .btn:focus-visible,
+      .text-btn:focus-visible,
+      .inline-btn:focus-visible,
+      .suggest-btn:focus-visible,
+      .input:focus-visible,
+      summary:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 2px;
+      }
+
+      /* Inline Banners */
+      .banner {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        font-size: 13px;
+        line-height: 1.5;
+        border: 1px solid var(--border);
+        background: var(--muted);
+        color: var(--fg);
+      }
+
+      .banner[data-tone='error'] {
+        border-color: color-mix(in srgb, var(--destructive) 30%, transparent);
+        background: color-mix(in srgb, var(--destructive) 9%, var(--bg));
+      }
+
+      .banner[data-tone='warn'] {
+        border-color: color-mix(in srgb, var(--status-warn) 35%, transparent);
+        background: color-mix(in srgb, var(--status-warn) 9%, var(--bg));
+      }
+
+      .banner-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      /* Main Workspace */
+      .workspace {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .actions-stack {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+
+      .actions-row {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+      }
+
+      .btn {
+        appearance: none;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        height: 38px;
+        padding: 0 14px;
+        border-radius: 8px;
+        border: 1px solid transparent;
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          border-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .btn:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+
+      .btn-full {
+        width: 100%;
+      }
+
+      .btn-sm {
+        height: 32px;
+        padding: 0 10px;
+        font-size: 13px;
+        border-radius: 6px;
+        flex-shrink: 0;
+      }
+
+      .btn-primary {
+        background: var(--primary);
+        color: var(--primary-fg);
+      }
+
+      .btn-primary:hover:not(:disabled) {
+        opacity: 0.9;
+      }
+
+      .btn-secondary {
+        background: var(--secondary);
+        color: var(--secondary-fg);
+        border-color: var(--border);
+      }
+
+      .btn-secondary:hover:not(:disabled) {
+        background: var(--accent);
+      }
+
+      .btn-ghost {
+        background: transparent;
+        color: var(--muted-fg);
+        border-color: transparent;
+      }
+
+      .btn-ghost:hover:not(:disabled) {
+        color: var(--destructive);
+        background: color-mix(in srgb, var(--destructive) 8%, transparent);
+      }
+
+      .text-btn {
+        appearance: none;
+        border: 0;
+        padding: 4px 2px;
+        margin: 0;
+        background: transparent;
+        color: var(--muted-fg);
+        font-family: inherit;
+        font-size: 13px;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .text-btn:hover:not(:disabled) {
+        color: var(--fg);
+      }
+
+      .text-btn:disabled {
+        opacity: 0.48;
+        cursor: default;
+      }
+
+      .text-btn-center {
+        align-self: center;
+      }
+
+      /* Active Connection Readout */
+      .readout {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 12px 14px;
+        border-radius: 10px;
+        background: var(--muted);
+      }
+
+      .readout-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .readout-label {
+        font-size: 13px;
+        color: var(--muted-fg);
+        flex-shrink: 0;
+      }
+
+      .readout-value {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        justify-content: flex-end;
+        font-size: 13px;
+        color: var(--fg);
+        text-align: right;
+      }
+
+      .mono {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        color: var(--fg);
+      }
+
+      .truncate {
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .tabular {
+        font-variant-numeric: tabular-nums;
+      }
+
+      .inline-btn {
+        appearance: none;
+        border: 0;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: var(--card);
+        color: var(--fg);
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.4;
+        white-space: nowrap;
+        flex-shrink: 0;
+        cursor: pointer;
+        transition:
+          background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .inline-btn:hover {
+        background: var(--accent);
+      }
+
+      .expiry-warn {
+        color: var(--status-warn);
+        font-weight: 500;
+      }
+
+      /* QR Presentation (borderless container, single crisp white frame) */
+      .qr-card {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .qr-frame {
+        appearance: none;
+        align-self: center;
+        max-width: 100%;
+        padding: 10px;
+        border-radius: 10px;
+        background: #ffffff;
+        border: 1px solid rgb(0 0 0 / 0.08);
+        box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+        cursor: zoom-in;
+      }
+
+      .qr-frame:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 2px;
+      }
+
+      canvas {
+        display: block;
+        max-width: 100%;
+        height: auto;
+        image-rendering: pixelated;
+      }
+
+      .countdown-block {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+      }
+
+      .countdown-track {
+        width: 100%;
+        height: 2px;
+        border-radius: 999px;
+        background: var(--muted);
+        overflow: hidden;
+      }
+
+      .countdown-fill {
+        height: 100%;
+        width: 100%;
+        background: var(--muted-fg);
+        opacity: 0.45;
+        transition: width 1s linear;
+      }
+
+      .countdown-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--muted-fg);
+      }
+
+      .countdown-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        flex-shrink: 0;
+      }
+
+      .countdown-row .text-btn {
+        font-size: 12px;
+        white-space: nowrap;
+      }
+
+      .qr-validity {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted-fg);
+      }
+
+      .qr-steps {
+        margin: 0;
+        padding-left: 18px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 13px;
+        line-height: 1.55;
+        color: var(--muted-fg);
+      }
+
+      /* Lightbox Zoom Modal */
+      .qr-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgb(0 0 0 / 0.72);
+      }
+
+      .qr-modal-dialog {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        max-width: 100%;
+      }
+
+      .qr-modal-frame {
+        padding: 12px;
+        border-radius: 12px;
+        background: #ffffff;
+        box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+      }
+
+      .qr-modal-close {
+        background: var(--card);
+        color: var(--fg);
+        border-color: var(--border);
+      }
+
+      /* Disclosures */
+      .disclosures {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .disclosure {
+        border-top: 1px solid var(--border);
+        padding-top: 10px;
+      }
+
+      .disclosure summary {
+        list-style: none;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 4px 0;
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--muted-fg);
+        cursor: pointer;
+        user-select: none;
+        transition: color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .disclosure summary::-webkit-details-marker {
+        display: none;
+      }
+
+      .disclosure summary:hover,
+      .disclosure[open] > summary {
+        color: var(--fg);
+      }
+
+      .url-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--muted);
+        min-width: 0;
+      }
+
+      .disclosure summary::after {
+        content: '';
+        width: 6px;
+        height: 6px;
+        border-right: 1.5px solid currentColor;
+        border-bottom: 1.5px solid currentColor;
+        transform: rotate(-45deg);
+        margin-right: 4px;
+        transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .disclosure[open] summary::after {
+        transform: rotate(45deg);
+      }
+
+      .disclosure-body {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+        margin-top: 12px;
+      }
+
+      .field {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+
+      .field-label {
+        font-size: 12px;
+        color: var(--muted-fg);
+      }
+
+      .helper-text {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted-fg);
+      }
+
+      .input {
+        width: 100%;
+        height: 36px;
+        padding: 0 10px;
+        border-radius: 6px;
+        border: 1px solid var(--input-border);
+        background: var(--bg);
+        color: var(--fg);
+        font-family: inherit;
+        font-size: 13px;
+        transition: border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .input:disabled {
+        opacity: 0.6;
+        background: var(--muted);
+      }
+
+      .input[aria-invalid='true'] {
+        border-color: var(--destructive);
+      }
+
+      .validation {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+        font-size: 12px;
+        color: var(--destructive);
+      }
+
+      .suggest-btn {
+        appearance: none;
+        border: 1px solid var(--border);
+        border-radius: 6px;
+        padding: 2px 8px;
+        background: var(--secondary);
+        color: var(--fg);
+        font-family: inherit;
+        font-size: 12px;
+        line-height: 1.4;
+        cursor: pointer;
+        transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .suggest-btn:hover {
+        background: var(--accent);
+      }
+
+      .advanced-group {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .divider {
+        height: 1px;
+        background: var(--border);
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::before,
+        *::after {
+          transition-duration: 0.01ms !important;
+          animation-duration: 0.01ms !important;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main class="shell">
+      <header class="header">
+        <div class="header-meta">
+          <h1 class="title">手机远程连接</h1>
+          <div id="computer" class="computer"></div>
+        </div>
+        <div id="statusIndicator" class="status-indicator" role="status" aria-live="polite">
+          <span id="statusDot" class="status-dot" data-kind="stopped"></span>
+          <span id="statusLabel">未开启</span>
+        </div>
+      </header>
+
+      <p class="intro">
+        通过电脑的固定私有通道连接手机 Orca。手机无需登录微软账号，扫码或粘贴连接码即可直连（每次连接码 24 小时有效）。
+      </p>
+
+      <div id="alertBanner" class="banner" role="alert" hidden>
+        <div id="alertText"></div>
+        <button id="loginBtn" type="button" class="btn btn-primary btn-full" hidden>
+          在电脑上登录微软账号
+        </button>
+      </div>
+
+      <div id="switchBanner" class="banner" data-tone="warn" hidden>
+        <div class="banner-row">
+          <span id="switchText">当前正在运行临时通道，可随时切换回固定通道。</span>
+          <button id="switchModeBtn" type="button" class="btn btn-secondary btn-sm">
+            停止并切换
+          </button>
+        </div>
+      </div>
+
+      <section class="workspace" aria-label="手机远程连接">
+        <div id="stoppedActions" class="actions-stack">
+          <button id="startWithQrBtn" type="button" class="btn btn-primary btn-full" disabled>
+            开启并生成连接码
+          </button>
+          <button id="startQuietBtn" type="button" class="text-btn text-btn-center" disabled>
+            直接开启（手机已有未过期连接码）
+          </button>
+        </div>
+
+        <div id="runningSection" class="actions-stack" hidden>
+          <div class="readout">
+            <div class="readout-row">
+              <span id="channelRowLabel" class="readout-label">固定通道</span>
+              <div class="readout-value">
+                <code id="activeChannelValue" class="mono truncate"></code>
+              </div>
+            </div>
+            <div class="readout-row">
+              <span class="readout-label">连接码</span>
+              <div class="readout-value">
+                <span id="activeTokenExpiry" class="tabular"></span>
+              </div>
+            </div>
+          </div>
+
+          <div class="actions-row">
+            <button id="refreshCodeBtn" type="button" class="btn btn-secondary" disabled>
+              刷新连接码
+            </button>
+            <button id="stopBtn" type="button" class="btn btn-ghost" disabled>停止</button>
+          </div>
+        </div>
+      </section>
+
+      <section id="qrCard" class="qr-card" aria-label="连接二维码" hidden>
+        <button
+          id="qrFrame"
+          type="button"
+          class="qr-frame"
+          title="点击放大二维码"
+          aria-label="放大二维码"
+        >
+          <canvas id="qr"></canvas>
+        </button>
+        <div class="countdown-block">
+          <div class="countdown-track" aria-hidden="true">
+            <div id="countdownFill" class="countdown-fill"></div>
+          </div>
+          <div class="countdown-row">
+            <span id="countdownText" class="tabular">120 秒后自动隐藏</span>
+            <div class="countdown-actions">
+              <button id="zoomQrBtn" type="button" class="text-btn">放大二维码</button>
+              <button id="hideQrBtn" type="button" class="text-btn">立即隐藏</button>
+            </div>
+          </div>
+        </div>
+        <button id="copyCodeBtn" type="button" class="btn btn-secondary btn-full" hidden>
+          复制连接码
+        </button>
+        <p id="qrValidity" class="qr-validity tabular"></p>
+        <ol id="qrSteps" class="qr-steps">
+          <li id="qrStep1">
+            首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。
+          </li>
+          <li id="qrStep2">
+            24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。
+          </li>
+        </ol>
+      </section>
+
+      <div class="disclosures">
+        <details id="settingsDetails" class="disclosure">
+          <summary>通道设置与更多信息</summary>
+          <div class="disclosure-body">
+            <div class="field">
+              <label class="field-label" for="tunnelName">
+                固定通道名称（3 至 50 位小写字母、数字和连字符）
+              </label>
+              <input
+                id="tunnelName"
+                class="input"
+                autocomplete="off"
+                spellcheck="false"
+                maxlength="50"
+              />
+            </div>
+            <p id="nameLockedHint" class="helper-text" hidden>
+              通道运行中不可修改，停止后可更改固定通道名称。
+            </p>
+            <div id="nameValidation" class="validation" hidden>
+              <span id="nameHint"></span>
+              <button id="nameSuggestBtn" type="button" class="suggest-btn" hidden></button>
+            </div>
+
+            <div id="tunnelUrlSection" class="field" hidden>
+              <span class="field-label">当前通道地址（仅供排查，手机连接请使用「复制连接码」）</span>
+              <div class="url-row">
+                <code id="activeTunnelUrl" class="mono truncate"></code>
+                <button id="copyUrlBtn" type="button" class="inline-btn">复制地址</button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="advanced-group">
+              <p class="helper-text">
+                如需排查或临时测试，可创建不绑定固定名称的一次性私有通道。
+              </p>
+              <button
+                id="createEphemeralBtn"
+                type="button"
+                class="btn btn-secondary btn-full"
+                disabled
+              >
+                创建一次性临时通道
+              </button>
+              <p id="ephemeralConflictHint" class="helper-text" hidden>
+                请先停止当前通道后再创建临时通道。
+              </p>
+            </div>
+
+            <div class="divider"></div>
+
+            <p class="helper-text">
+              仅在允许使用 Microsoft Dev Tunnel 的工作网络使用；开启后本机将允许已配对的手机访问。
+            </p>
+          </div>
+        </details>
+      </div>
+    </main>
+
+    <div
+      id="qrModal"
+      class="qr-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="放大后的连接二维码"
+      hidden
+    >
+      <div class="qr-modal-dialog">
+        <div class="qr-modal-frame">
+          <canvas id="qrZoom"></canvas>
+        </div>
+        <button id="closeModalBtn" type="button" class="btn btn-sm qr-modal-close">关闭</button>
+      </div>
+    </div>
+
+    <script>
+      const el = (id) => document.getElementById(id)
+      const storageKey = 'ms-dev-tunnel:namedTunnel'
+      const pairedBeforeKey = 'ms-dev-tunnel:hasPairedBefore'
+      const lastMintedKey = 'ms-dev-tunnel:lastMinted'
+      const tunnelNameRe = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/
+      const QR_QUIET_MODULES = 4
+      const QR_TTL_MS = 120000
+      const WHITE_RGBA = 0xffffffff
+      const BLACK_RGBA = new Uint32Array(new Uint8Array([0, 0, 0, 255]).buffer)[0]
+      const qrDrawCache = new WeakMap()
+
+      let busy = false
+      let generation = 0
+      let poll = 0
+      let pollTimer = null
+      let refreshing = false
+      let sessionId = null
+      let lastStatus = null
+      let tunnelNameInitialized = false
+      let defaultName = ''
+      let inlineError = ''
+      let lastValidatedName = null
+      let lastNameValid = true
+      let lastAction = { name: 'connectNamed', input: { showQr: true }, qrKind: 'named' }
+
+      let qrTimer = null
+      let qrInterval = null
+      let qrDeadline = 0
+      let currentQr = null
+      let currentPairingCode = ''
+      let currentQrKind = null
+      let currentQrCompact = false
+      let fitQrRaf = 0
+      let lastObservedWidth = 0
+      let lastQrLayout = null
+
+      const statusLabels = {
+        stopped: '未开启',
+        starting: '连接中…',
+        running: '运行中',
+        auth_required: '需登录',
+        error: '出错'
+      }
+
+      function pad2(n) {
+        return String(n).padStart(2, '0')
+      }
+
+      function formatClockTarget(ts) {
+        const target = new Date(ts)
+        const now = new Date()
+        const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        const startOfTarget = new Date(
+          target.getFullYear(),
+          target.getMonth(),
+          target.getDate()
+        ).getTime()
+        const dayDiff = Math.round((startOfTarget - startOfToday) / 86400000)
+        const hm = `${pad2(target.getHours())}:${pad2(target.getMinutes())}`
+        if (dayDiff === 0) return `今天 ${hm}`
+        if (dayDiff === 1) return `明天 ${hm}`
+        return `${target.getMonth() + 1}月${target.getDate()}日 ${hm}`
+      }
+
+      function formatRemainingCompact(diffMs) {
+        const totalMins = Math.max(1, Math.ceil(diffMs / 60000))
+        if (totalMins < 60) return `${totalMins} 分钟`
+        if (totalMins < 120) {
+          const remMins = totalMins - 60
+          return remMins > 0 ? `1 小时 ${remMins} 分` : '约 1 小时'
+        }
+        return `${Math.floor(diffMs / 3600000)} 小时`
+      }
+
+      function readHasPairedBefore() {
+        try {
+          return localStorage.getItem(pairedBeforeKey) === '1'
+        } catch {
+          return false
+        }
+      }
+
+      function readLastMinted() {
+        try {
+          const raw = localStorage.getItem(lastMintedKey)
+          if (!raw) return null
+          const parsed = JSON.parse(raw)
           if (
-            id === generation &&
-            !document.hidden &&
-            current?.sessionId &&
-            current.sessionId === result.sessionId
-          )
-            show(result)
+            parsed &&
+            typeof parsed.tunnelName === 'string' &&
+            Number.isFinite(parsed.tokenExpiresAt)
+          ) {
+            return parsed
+          }
+        } catch {}
+        return null
+      }
+
+      let hasPairedBeforeCache = readHasPairedBefore()
+      let lastMintedCache = readLastMinted()
+
+      function recordLastMinted(tunnelName, tokenExpiresAt) {
+        hasPairedBeforeCache = true
+        if (tunnelName && Number.isFinite(tokenExpiresAt)) {
+          lastMintedCache = { tunnelName, tokenExpiresAt }
         }
-      } catch {
-        if (id === generation) el('error').textContent = '面板请求失败，请检查上方进程状态。'
-      } finally {
-        busy = false
-        await refresh()
+        try {
+          localStorage.setItem(pairedBeforeKey, '1')
+          if (tunnelName && Number.isFinite(tokenExpiresAt)) {
+            localStorage.setItem(
+              lastMintedKey,
+              JSON.stringify({ tunnelName, tokenExpiresAt })
+            )
+          }
+        } catch {}
       }
-    }
-    el('start').onclick = () => run('start', {})
-    el('connect').onclick = () => run('connect', {})
-    el('login').onclick = () => run('login', {})
-    el('stop').onclick = () => run('stop', {})
-    el('configured').onclick = () =>
-      run('code', { clientId: el('client').value.trim(), tenantId: el('tenant').value.trim() })
-    el('manual').onclick = () => run('code', null)
-    el('hide').onclick = hide
-    document.addEventListener('input', () => {
-      generation++
-      clearCode()
-    })
-    document.addEventListener('visibilitychange', () => {
-      if (document.hidden) {
-        generation++
-        clearCode()
-      } else {
-        refresh()
+
+      function formatReadoutExpiry(ts, mode, activeTunnelName) {
+        if (Number.isFinite(ts)) {
+          const diffMs = ts - Date.now()
+          if (diffMs <= 0) {
+            return { text: '已过期，请刷新', expired: true }
+          }
+          const totalMins = Math.max(1, Math.ceil(diffMs / 60000))
+          if (totalMins < 60) {
+            return { text: `剩 ${totalMins} 分钟`, expired: false }
+          }
+          return {
+            text: `${formatClockTarget(ts)} · 剩 ${formatRemainingCompact(diffMs)}`,
+            expired: false
+          }
+        }
+        if (mode === 'named') {
+          const saved = lastMintedCache
+          if (
+            saved &&
+            saved.tunnelName === activeTunnelName &&
+            saved.tokenExpiresAt > Date.now()
+          ) {
+            return {
+              text: `沿用上次连接码（约剩 ${formatRemainingCompact(saved.tokenExpiresAt - Date.now())}，手机自动重连）`,
+              expired: false
+            }
+          }
+          return {
+            text: '沿用手机现有连接码（若已过期请点下方刷新）',
+            expired: false
+          }
+        }
+        return { text: '已生成（若需重扫请点下方刷新）', expired: false }
       }
-    })
-    refresh()
-    setInterval(() => {
-      if (!document.hidden && !refreshing) refresh()
-    }, 1000)
-  </script>
+
+      function formatQrValidity(ts, kind) {
+        if (kind === 'legacy' || !Number.isFinite(ts)) {
+          return '含本机连接信息，请勿截图分享'
+        }
+        return `本连接码有效至 ${formatClockTarget(ts)}（24 小时）· 含敏感连接信息，请勿截图分享`
+      }
+
+      function readSavedName() {
+        try {
+          const saved = localStorage.getItem(storageKey) || ''
+          return tunnelNameRe.test(saved) ? saved : ''
+        } catch {
+          return ''
+        }
+      }
+
+      function saveTunnelName(value) {
+        try {
+          if (value && tunnelNameRe.test(value)) {
+            localStorage.setItem(storageKey, value)
+          } else if (!value) {
+            localStorage.removeItem(storageKey)
+          }
+        } catch {}
+      }
+
+      function slugifyName(raw) {
+        const slug = String(raw || '')
+          .toLowerCase()
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 50)
+          .replace(/-+$/, '')
+        return tunnelNameRe.test(slug) ? slug : ''
+      }
+
+      function effectiveTunnelName() {
+        const value = el('tunnelName').value.trim()
+        return value || defaultName
+      }
+
+      function validateNameInput({ persist = false } = {}) {
+        const raw = el('tunnelName').value.trim()
+        if (!persist && raw === lastValidatedName) return lastNameValid
+
+        const input = el('tunnelName')
+        const box = el('nameValidation')
+        const hint = el('nameHint')
+        const suggestBtn = el('nameSuggestBtn')
+
+        lastValidatedName = raw
+        if (!raw) {
+          input.removeAttribute('aria-invalid')
+          box.hidden = true
+          suggestBtn.hidden = true
+          if (persist && tunnelNameInitialized) saveTunnelName('')
+          lastNameValid = true
+          return true
+        }
+        if (tunnelNameRe.test(raw)) {
+          input.removeAttribute('aria-invalid')
+          box.hidden = true
+          suggestBtn.hidden = true
+          if (persist) saveTunnelName(raw)
+          lastNameValid = true
+          return true
+        }
+
+        input.setAttribute('aria-invalid', 'true')
+        const suggestion = slugifyName(raw)
+        hint.textContent = suggestion
+          ? '仅支持小写字母、数字和连字符'
+          : '长度须为 3 至 50 位，且以小写字母或数字开头和结尾'
+        if (suggestion && suggestion !== raw) {
+          suggestBtn.textContent = `改为 ${suggestion}`
+          suggestBtn.dataset.value = suggestion
+          suggestBtn.hidden = false
+        } else {
+          suggestBtn.hidden = true
+        }
+        box.hidden = false
+        lastNameValid = false
+        return false
+      }
+
+      async function copyText(text, button, doneLabel) {
+        if (!text) return
+        const original = button.dataset.label || button.textContent
+        button.dataset.label = original
+        let copied = false
+        try {
+          if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text)
+            copied = true
+          }
+        } catch {}
+        if (!copied) {
+          const area = document.createElement('textarea')
+          area.value = text
+          area.style.position = 'fixed'
+          area.style.opacity = '0'
+          document.body.appendChild(area)
+          area.select()
+          try {
+            copied = document.execCommand('copy')
+          } catch {}
+          document.body.removeChild(area)
+        }
+        if (copied) {
+          button.textContent = doneLabel
+          clearTimeout(Number(button.dataset.timer || 0))
+          const t = setTimeout(() => {
+            button.textContent = button.dataset.label || original
+          }, 2000)
+          button.dataset.timer = String(t)
+        }
+      }
+
+      function drawQr(canvas, size, bits, targetCss) {
+        const dpr = window.devicePixelRatio || 1
+        const prev = qrDrawCache.get(canvas)
+        if (
+          prev &&
+          prev.size === size &&
+          prev.bits === bits &&
+          prev.targetCss === targetCss &&
+          prev.dpr === dpr
+        ) {
+          return
+        }
+        const total = size + QR_QUIET_MODULES * 2
+        // ponytail: cap scale at 4 + single ImageData upload instead of ~10k fillRect calls
+        const internalScale = Math.min(4, Math.max(2, Math.ceil((targetCss * dpr) / total)))
+        const px = total * internalScale
+        if (canvas.width !== px || canvas.height !== px) {
+          canvas.width = canvas.height = px
+        }
+        const ctx = canvas.getContext('2d')
+        const img = ctx.createImageData(px, px)
+        const buf = new Uint32Array(img.data.buffer, img.data.byteOffset, px * px)
+        buf.fill(WHITE_RGBA)
+        for (let i = 0; i < bits.length; i++) {
+          if (bits[i] !== '1') continue
+          const x0 = (QR_QUIET_MODULES + (i % size)) * internalScale
+          const y0 = (QR_QUIET_MODULES + Math.floor(i / size)) * internalScale
+          for (let dy = 0; dy < internalScale; dy++) {
+            const row = (y0 + dy) * px + x0
+            for (let dx = 0; dx < internalScale; dx++) {
+              buf[row + dx] = BLACK_RGBA
+            }
+          }
+        }
+        ctx.putImageData(img, 0, 0)
+        canvas.style.width = `${targetCss}px`
+        canvas.style.height = `${targetCss}px`
+        qrDrawCache.set(canvas, { size, bits, targetCss, dpr })
+      }
+
+      function closeQrModal() {
+        const modal = el('qrModal')
+        if (modal.hidden) return
+        modal.hidden = true
+        const zoomCanvas = el('qrZoom')
+        qrDrawCache.delete(zoomCanvas)
+        zoomCanvas.width = 0
+        zoomCanvas.style.removeProperty('width')
+        zoomCanvas.style.removeProperty('height')
+      }
+
+      function fitQrModal() {
+        if (el('qrModal').hidden || !currentQr) return
+        const targetCss = Math.max(
+          180,
+          Math.floor(Math.min(window.innerWidth - 64, window.innerHeight - 130, 480))
+        )
+        drawQr(el('qrZoom'), currentQr.size, currentQr.bits, targetCss)
+      }
+
+      function openQrModal() {
+        if (!currentQr || el('qrCard').hidden) return
+        el('qrModal').hidden = false
+        fitQrModal()
+        el('closeModalBtn').focus()
+      }
+
+      function clearQr() {
+        if (
+          !currentQr &&
+          !qrTimer &&
+          !qrInterval &&
+          !fitQrRaf &&
+          el('qrCard').hidden &&
+          el('qrModal').hidden
+        ) {
+          return
+        }
+        clearTimeout(qrTimer)
+        clearInterval(qrInterval)
+        if (fitQrRaf) {
+          cancelAnimationFrame(fitQrRaf)
+          fitQrRaf = 0
+        }
+        qrTimer = null
+        qrInterval = null
+        qrDeadline = 0
+        currentQr = null
+        currentPairingCode = ''
+        currentQrKind = null
+        currentQrCompact = false
+        lastObservedWidth = 0
+        lastQrLayout = null
+        closeQrModal()
+        const canvas = el('qr')
+        qrDrawCache.delete(canvas)
+        canvas.width = 0
+        canvas.style.removeProperty('width')
+        canvas.style.removeProperty('height')
+        el('qrCard').hidden = true
+        el('copyCodeBtn').hidden = true
+      }
+
+      function fitQr() {
+        if (document.hidden || el('qrCard').hidden || !currentQr) return
+        const cardWidth = el('qrCard').clientWidth
+        if (cardWidth <= 0) return
+        const winW = window.innerWidth
+        const winH = window.innerHeight
+        const frameInner = Math.max(160, Math.floor(cardWidth - 22))
+        const maxCss = currentQrCompact
+          ? Math.min(240, frameInner)
+          : Math.min(320, frameInner)
+        let targetCss = Math.max(
+          160,
+          Math.min(maxCss, Math.floor(winH * 0.62))
+        )
+        // ponytail: prevent scrollbar-induced 2-state width oscillation when window size is unchanged
+        if (
+          lastQrLayout &&
+          lastQrLayout.winW === winW &&
+          lastQrLayout.winH === winH &&
+          targetCss > lastQrLayout.targetCss
+        ) {
+          targetCss = lastQrLayout.targetCss
+        }
+        lastQrLayout = { winW, winH, targetCss }
+        drawQr(el('qr'), currentQr.size, currentQr.bits, targetCss)
+        fitQrModal()
+      }
+
+      function scheduleFitQr() {
+        if (fitQrRaf || document.hidden || el('qrCard').hidden || !currentQr) return
+        fitQrRaf = requestAnimationFrame(() => {
+          fitQrRaf = 0
+          fitQr()
+        })
+      }
+
+      let scaleMql = null
+      let scaleHandler = null
+      let watchedDpr = 0
+
+      function watchScale() {
+        const dpr = window.devicePixelRatio || 1
+        if (scaleMql && scaleHandler) {
+          scaleMql.removeEventListener('change', scaleHandler)
+          scaleMql = null
+          scaleHandler = null
+        }
+        watchedDpr = dpr
+        const mql = matchMedia(`(resolution: ${dpr}dppx)`)
+        if (!mql.matches) return
+        scaleMql = mql
+        scaleHandler = (e) => {
+          if (e.matches) return
+          if ((window.devicePixelRatio || 1) === watchedDpr) return
+          watchScale()
+          scheduleFitQr()
+        }
+        mql.addEventListener('change', scaleHandler, { once: true })
+      }
+      watchScale()
+      window.addEventListener('resize', () => {
+        if ((window.devicePixelRatio || 1) !== watchedDpr) watchScale()
+        scheduleFitQr()
+      })
+      new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1]
+        const width = Math.round(entry?.contentRect?.width ?? 0)
+        if (!width || width === lastObservedWidth) return
+        lastObservedWidth = width
+        scheduleFitQr()
+      }).observe(el('qrCard'))
+
+      function updateCountdown() {
+        const remainingMs = Math.max(0, qrDeadline - Date.now())
+        const seconds = Math.ceil(remainingMs / 1000)
+        el('countdownText').textContent = `${seconds} 秒后自动隐藏`
+        el('countdownFill').style.width = `${(remainingMs / QR_TTL_MS) * 100}%`
+      }
+
+      function showQr(result, kind) {
+        clearQr()
+        const { size, bits, pairingCode, pairingUrl, tokenExpiresAt } = result
+        currentQr = { size, bits }
+        currentQrKind = kind
+        currentPairingCode =
+          typeof pairingCode === 'string'
+            ? pairingCode
+            : typeof pairingUrl === 'string'
+              ? pairingUrl
+              : ''
+        currentQrCompact = size <= 75
+        el('copyCodeBtn').hidden = !currentPairingCode
+        el('qrValidity').textContent = formatQrValidity(tokenExpiresAt, kind)
+
+        if (kind === 'legacy') {
+          el('qrStep1').textContent =
+            '在手机 Orca 内的「扫描二维码」扫码完成连接（勿用 iPhone 系统相机直接扫）。'
+          el('qrStep2').hidden = true
+        } else {
+          el('qrStep1').textContent =
+            '首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。'
+          el('qrStep2').textContent =
+            '24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。'
+          el('qrStep2').hidden = false
+        }
+
+        el('qrCard').hidden = false
+        qrDeadline = Date.now() + QR_TTL_MS
+        el('countdownFill').style.width = '100%'
+        updateCountdown()
+        qrInterval = setInterval(updateCountdown, 500)
+        qrTimer = setTimeout(clearQr, QR_TTL_MS)
+        fitQr()
+        el('qrCard').scrollIntoView({ block: 'nearest' })
+      }
+
+      function render(result) {
+        lastStatus = result
+        const {
+          statusKind = 'stopped',
+          mode = null,
+          active = false,
+          state = '未开启',
+          computer = '',
+          login = false,
+          defaultTunnelName = '',
+          namedTunnel = null,
+          tunnelUrl = null,
+          tunnelId = null,
+          tokenExpiresAt = null
+        } = result
+
+        defaultName = defaultTunnelName || defaultName
+        if (!tunnelNameInitialized && defaultName) {
+          el('tunnelName').value = readSavedName() || defaultName
+          tunnelNameInitialized = true
+          validateNameInput()
+        }
+
+        if (!result.sessionId || result.sessionId !== sessionId) {
+          clearQr()
+        }
+        sessionId = result.sessionId
+
+        el('computer').textContent = computer
+        const effectiveKind = busy && statusKind === 'stopped' ? 'starting' : statusKind
+        el('statusDot').dataset.kind = effectiveKind
+        el('statusLabel').textContent = statusLabels[effectiveKind] || '未开启'
+
+        const alertBanner = el('alertBanner')
+        const showStatusAlert = statusKind === 'auth_required' || statusKind === 'error'
+        const bannerMessage = inlineError || (showStatusAlert ? state : '')
+        if (bannerMessage) {
+          alertBanner.hidden = false
+          alertBanner.dataset.tone = login ? 'warn' : 'error'
+          el('alertText').textContent = bannerMessage
+          el('loginBtn').hidden = busy || result.busy || !login
+        } else {
+          alertBanner.hidden = true
+          el('loginBtn').hidden = true
+        }
+
+        const pending = busy || !!result.busy
+        const runningNamed = active && mode === 'named'
+        const runningEphemeral = active && mode === 'ephemeral'
+        const isRunning = runningNamed || runningEphemeral
+
+        el('switchBanner').hidden = !runningEphemeral
+        el('switchModeBtn').disabled = pending
+
+        const nameOk = validateNameInput()
+        el('stoppedActions').hidden = isRunning
+        el('runningSection').hidden = !isRunning
+
+        el('startQuietBtn').textContent = hasPairedBeforeCache
+          ? '直接开启（沿用 24 小时内的连接码）'
+          : '直接开启（手机已有未过期连接码）'
+
+        el('startWithQrBtn').disabled = pending || isRunning || !nameOk
+        el('startQuietBtn').disabled = pending || isRunning || !nameOk
+        el('refreshCodeBtn').disabled = pending || !sessionId
+        el('stopBtn').disabled = pending
+
+        el('tunnelName').disabled = pending || runningNamed
+        el('nameLockedHint').hidden = !runningNamed
+
+        if (isRunning) {
+          const activeName = namedTunnel || effectiveTunnelName()
+          el('channelRowLabel').textContent = runningNamed ? '固定通道' : '临时通道'
+          const channelDisplay = runningNamed ? activeName : tunnelId || '一次性私有通道'
+          el('activeChannelValue').textContent = channelDisplay
+          el('activeChannelValue').title = channelDisplay
+
+          const expiry = formatReadoutExpiry(tokenExpiresAt, mode, activeName)
+          const expiryEl = el('activeTokenExpiry')
+          expiryEl.textContent = expiry.text
+          expiryEl.classList.toggle('expiry-warn', expiry.expired)
+
+          const refreshBtn = el('refreshCodeBtn')
+          refreshBtn.classList.toggle('btn-primary', expiry.expired)
+          refreshBtn.classList.toggle('btn-secondary', !expiry.expired)
+        } else {
+          el('activeTokenExpiry').classList.remove('expiry-warn')
+          el('refreshCodeBtn').classList.remove('btn-primary')
+          el('refreshCodeBtn').classList.add('btn-secondary')
+        }
+
+        const hasUrl = isRunning && !!tunnelUrl
+        el('tunnelUrlSection').hidden = !hasUrl
+        if (hasUrl) {
+          el('activeTunnelUrl').textContent = tunnelUrl
+          el('activeTunnelUrl').title = tunnelUrl
+        }
+
+        el('createEphemeralBtn').disabled = pending || isRunning
+        el('ephemeralConflictHint').hidden = !isRunning
+      }
+
+      async function refresh() {
+        const ticket = ++poll
+        refreshing = true
+        try {
+          const result = await orca.plugin.request('status', {}, { timeoutMs: 8000 })
+          if (ticket !== poll) return
+          render(result)
+          return result
+        } catch {
+          if (ticket !== poll) return
+          clearQr()
+          sessionId = null
+          el('statusDot').dataset.kind = 'error'
+          el('statusLabel').textContent = '未连接'
+          el('alertBanner').hidden = false
+          el('alertBanner').dataset.tone = 'error'
+          el('alertText').textContent = '暂时无法读取连接状态，请稍候或重新打开侧栏。'
+          el('loginBtn').hidden = true
+        } finally {
+          if (ticket === poll) refreshing = false
+        }
+      }
+
+      function pollDelayMs() {
+        return busy || lastStatus?.busy || lastStatus?.statusKind === 'starting' ? 1500 : 3000
+      }
+
+      function schedulePoll() {
+        clearTimeout(pollTimer)
+        pollTimer = null
+        if (document.hidden) return
+        pollTimer = setTimeout(async () => {
+          pollTimer = null
+          if (document.hidden) return
+          if (!refreshing) await refresh()
+          schedulePoll()
+        }, pollDelayMs())
+      }
+
+      async function run(name, input, { qrKind = null } = {}) {
+        if (busy) return
+        busy = true
+        inlineError = ''
+        const id = ++generation
+        poll++
+        refreshing = false
+        if (name === 'stop') clearQr()
+        if (lastStatus) render(lastStatus)
+        schedulePoll()
+        try {
+          let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
+          if (id !== generation) return
+
+          let effectiveAction = name
+          if (name === 'login' && result?.signedIn) {
+            effectiveAction = lastAction.name
+            const resumeInput =
+              lastAction.name === 'connectNamed' || lastAction.name === 'startNamed'
+                ? { ...lastAction.input, name: lastAction.input?.name || effectiveTunnelName() }
+                : lastAction.input
+            result = await orca.plugin.request(lastAction.name, resumeInput, {
+              timeoutMs: 110000
+            })
+            qrKind = lastAction.qrKind || null
+            if (id !== generation) return
+          }
+
+          if (result?.error) {
+            inlineError = result.error
+          } else if (result?.bits) {
+            if (effectiveAction === 'connectNamed') {
+              recordLastMinted(
+                result.namedTunnel || input?.name || effectiveTunnelName(),
+                result.tokenExpiresAt
+              )
+            }
+            const current = await refresh()
+            if (
+              id === generation &&
+              !document.hidden &&
+              current?.sessionId &&
+              current.sessionId === result.sessionId
+            ) {
+              showQr(result, qrKind || (current.mode === 'named' ? 'named' : 'ephemeral'))
+            }
+          }
+        } catch {
+          if (id === generation) {
+            inlineError = '操作请求失败，请检查上方连接状态后重试。'
+          }
+        } finally {
+          busy = false
+          await refresh()
+          schedulePoll()
+        }
+      }
+
+      el('startWithQrBtn').onclick = () => {
+        if (!validateNameInput()) {
+          el('settingsDetails').open = true
+          return
+        }
+        const name = effectiveTunnelName()
+        saveTunnelName(name)
+        lastAction = { name: 'connectNamed', input: { name, showQr: true }, qrKind: 'named' }
+        run('connectNamed', { name, showQr: true }, { qrKind: 'named' })
+      }
+
+      el('startQuietBtn').onclick = () => {
+        if (!validateNameInput()) {
+          el('settingsDetails').open = true
+          return
+        }
+        const name = effectiveTunnelName()
+        saveTunnelName(name)
+        lastAction = { name: 'startNamed', input: { name }, qrKind: null }
+        run('startNamed', { name })
+      }
+
+      el('refreshCodeBtn').onclick = () => {
+        if (lastStatus?.mode === 'ephemeral') {
+          lastAction = { name: 'connect', input: {}, qrKind: 'ephemeral' }
+          run('connect', {}, { qrKind: 'ephemeral' })
+          return
+        }
+        const name = lastStatus?.namedTunnel || effectiveTunnelName()
+        lastAction = { name: 'connectNamed', input: { name, showQr: true }, qrKind: 'named' }
+        run('connectNamed', { name, showQr: true }, { qrKind: 'named' })
+      }
+
+      el('stopBtn').onclick = () => run('stop', {})
+
+      el('switchModeBtn').onclick = () => {
+        if (!validateNameInput()) {
+          el('settingsDetails').open = true
+          return
+        }
+        const name = effectiveTunnelName()
+        saveTunnelName(name)
+        lastAction = {
+          name: 'connectNamed',
+          input: { name, showQr: true, stopAndSwitch: true },
+          qrKind: 'named'
+        }
+        run('connectNamed', { name, showQr: true, stopAndSwitch: true }, { qrKind: 'named' })
+      }
+
+      el('createEphemeralBtn').onclick = () => {
+        lastAction = { name: 'connect', input: {}, qrKind: 'ephemeral' }
+        run('connect', {}, { qrKind: 'ephemeral' })
+      }
+
+      el('loginBtn').onclick = () => run('login', {})
+      el('hideQrBtn').onclick = clearQr
+      el('zoomQrBtn').onclick = openQrModal
+      el('qrFrame').onclick = openQrModal
+      el('closeModalBtn').onclick = closeQrModal
+      el('qrModal').onclick = (event) => {
+        if (event.target === el('qrModal')) closeQrModal()
+      }
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !el('qrModal').hidden) {
+          closeQrModal()
+        }
+      })
+
+      el('copyUrlBtn').onclick = () =>
+        copyText(el('activeTunnelUrl').textContent, el('copyUrlBtn'), '已复制')
+
+      el('copyCodeBtn').onclick = () =>
+        copyText(currentPairingCode, el('copyCodeBtn'), '已复制')
+
+      el('tunnelName').addEventListener('input', () => {
+        inlineError = ''
+        validateNameInput({ persist: true })
+        if (lastStatus) render(lastStatus)
+      })
+
+      el('nameSuggestBtn').onclick = () => {
+        const value = el('nameSuggestBtn').dataset.value || ''
+        if (!value) return
+        el('tunnelName').value = value
+        validateNameInput({ persist: true })
+        if (lastStatus) render(lastStatus)
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) {
+          clearTimeout(pollTimer)
+          pollTimer = null
+          // Only hide the QR canvas; never abort an in-flight login or connection flow.
+          clearQr()
+        } else {
+          refresh().finally(schedulePoll)
+        }
+      })
+
+      refresh().finally(schedulePoll)
+    </script>
+  </body>
 </html>
