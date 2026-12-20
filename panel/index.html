@@ -107,6 +107,26 @@
         text-overflow: ellipsis;
       }
 
+      .account-meta {
+        margin-top: 2px;
+        font-size: 12px;
+        line-height: 1.4;
+        color: var(--muted-fg);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .account-warn {
+        color: var(--status-warn);
+        font-weight: 500;
+      }
+
+      .security-ok {
+        color: var(--status-ok);
+        font-weight: 500;
+      }
+
       .status-indicator {
         display: inline-flex;
         align-items: center;
@@ -276,6 +296,25 @@
 
       .btn-ghost:hover:not(:disabled) {
         color: var(--destructive);
+        background: color-mix(in srgb, var(--destructive) 8%, transparent);
+      }
+
+      .btn-danger {
+        background: var(--destructive);
+        color: #ffffff;
+      }
+
+      .btn-danger:hover:not(:disabled) {
+        opacity: 0.9;
+      }
+
+      .btn-danger-outline {
+        background: transparent;
+        color: var(--destructive);
+        border-color: color-mix(in srgb, var(--destructive) 35%, transparent);
+      }
+
+      .btn-danger-outline:hover:not(:disabled) {
         background: color-mix(in srgb, var(--destructive) 8%, transparent);
       }
 
@@ -651,6 +690,114 @@
         gap: 8px;
       }
 
+      .copy-disclosure {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .confirm-box {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+        padding: 10px 12px;
+        border-radius: 8px;
+        border: 1px solid color-mix(in srgb, var(--status-warn) 35%, transparent);
+        background: color-mix(in srgb, var(--status-warn) 8%, var(--bg));
+      }
+
+      .confirm-box[data-tone='danger'] {
+        border-color: color-mix(in srgb, var(--destructive) 35%, transparent);
+        background: color-mix(in srgb, var(--destructive) 8%, var(--bg));
+      }
+
+      .confirm-actions {
+        display: flex;
+        gap: 8px;
+        justify-content: flex-end;
+      }
+
+      .warn-text {
+        color: var(--fg);
+      }
+
+      .feedback-ok {
+        margin: 0;
+        font-size: 12px;
+        color: var(--status-ok);
+      }
+
+      .feedback-err {
+        margin: 0;
+        font-size: 12px;
+        color: var(--destructive);
+      }
+
+      .device-list {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+
+      .device-row {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 9px 10px;
+        border-radius: 8px;
+        background: var(--muted);
+      }
+
+      .device-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        min-width: 0;
+      }
+
+      .device-info {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+
+      .device-title-line {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .device-name {
+        font-size: 13px;
+        font-weight: 500;
+        color: var(--fg);
+      }
+
+      .device-scope {
+        font-size: 11px;
+        padding: 1px 6px;
+        border-radius: 999px;
+        background: var(--card);
+        color: var(--muted-fg);
+        border: 1px solid var(--border);
+        flex-shrink: 0;
+      }
+
+      .device-meta {
+        font-size: 11px;
+        color: var(--muted-fg);
+      }
+
+      .device-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex-shrink: 0;
+      }
+
       .divider {
         height: 1px;
         background: var(--border);
@@ -672,6 +819,7 @@
         <div class="header-meta">
           <h1 class="title">手机远程连接</h1>
           <div id="computer" class="computer"></div>
+          <div id="accountMeta" class="account-meta" hidden></div>
         </div>
         <div id="statusIndicator" class="status-indicator" role="status" aria-live="polite">
           <span id="statusDot" class="status-dot" data-kind="stopped"></span>
@@ -723,6 +871,18 @@
                 <span id="activeTokenExpiry" class="tabular"></span>
               </div>
             </div>
+            <div id="accountRow" class="readout-row" hidden>
+              <span class="readout-label">宿主账号</span>
+              <div class="readout-value">
+                <span id="activeAccountValue" class="truncate"></span>
+              </div>
+            </div>
+            <div id="securityRow" class="readout-row" hidden>
+              <span class="readout-label">安全校验</span>
+              <div class="readout-value">
+                <span id="securityBadge" class="security-ok">私有通道（仅本人 · 单端口 HTTP）</span>
+              </div>
+            </div>
           </div>
 
           <div class="actions-row">
@@ -756,23 +916,33 @@
             </div>
           </div>
         </div>
-        <button id="copyCodeBtn" type="button" class="btn btn-secondary btn-full" hidden>
-          复制连接码
-        </button>
+        <div id="copyCodeDisclosure" class="copy-disclosure" hidden>
+          <button id="revealCopyCodeBtn" type="button" class="text-btn text-btn-center">
+            无法扫码？展开文本连接码
+          </button>
+          <div id="copyCodeConfirmBox" class="confirm-box" hidden>
+            <p class="helper-text warn-text">
+              完整连接码包含本机配对凭证与 24 小时通道令牌，复制后请勿发到聊天软件并尽快清空剪贴板。
+            </p>
+            <button id="copyCodeBtn" type="button" class="btn btn-secondary btn-full">
+              确认复制完整连接码
+            </button>
+          </div>
+        </div>
         <p id="qrValidity" class="qr-validity tabular"></p>
         <ol id="qrSteps" class="qr-steps">
           <li id="qrStep1">
-            首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。
+            首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」）扫码连接（勿用 iPhone 系统相机直接扫）。无法扫码时可展开上方文本连接码。
           </li>
           <li id="qrStep2">
-            24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。
+            24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码，聊天记录全部保留。
           </li>
         </ol>
       </section>
 
       <div class="disclosures">
         <details id="settingsDetails" class="disclosure">
-          <summary>通道设置与更多信息</summary>
+          <summary>高级与安全设置</summary>
           <div class="disclosure-body">
             <div class="field">
               <label class="field-label" for="tunnelName">
@@ -795,11 +965,54 @@
             </div>
 
             <div id="tunnelUrlSection" class="field" hidden>
-              <span class="field-label">当前通道地址（仅供排查，手机连接请使用「复制连接码」）</span>
+              <span class="field-label">当前通道地址（仅供排查，手机连接请扫码或展开文本连接码）</span>
               <div class="url-row">
                 <code id="activeTunnelUrl" class="mono truncate"></code>
                 <button id="copyUrlBtn" type="button" class="inline-btn">复制地址</button>
               </div>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="advanced-group">
+              <span class="field-label">紧急撤销 · 重置固定通道</span>
+              <p class="helper-text">
+                仅点击「停止」只会暂停转发，旧的 24 小时连接码在重启后仍有效。若连接码曾泄露或通道端口配置异常，请重置通道以立即作废所有旧连接码。
+              </p>
+              <button
+                id="resetTunnelBtn"
+                type="button"
+                class="btn btn-danger-outline btn-full"
+                disabled
+              >
+                重置通道（作废所有旧连接码）
+              </button>
+              <div id="resetConfirmBox" class="confirm-box" data-tone="danger" hidden>
+                <p id="resetConfirmText" class="helper-text warn-text"></p>
+                <div class="confirm-actions">
+                  <button id="cancelResetBtn" type="button" class="btn btn-secondary btn-sm">
+                    取消
+                  </button>
+                  <button id="confirmResetBtn" type="button" class="btn btn-danger btn-sm">
+                    确认重置
+                  </button>
+                </div>
+              </div>
+              <p id="resetFeedback" class="feedback-ok" hidden></p>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="advanced-group">
+              <span class="field-label">已配对设备管理</span>
+              <p class="helper-text">
+                按需查看当前电脑已配对的手机或远程 Orca 设备；吊销后该设备会立即断开且无法重连。
+              </p>
+              <button id="loadDevicesBtn" type="button" class="btn btn-secondary btn-full">
+                查看已配对设备
+              </button>
+              <p id="devicesStatus" class="helper-text" hidden></p>
+              <div id="devicesList" class="device-list" hidden></div>
             </div>
 
             <div class="divider"></div>
@@ -824,7 +1037,7 @@
             <div class="divider"></div>
 
             <p class="helper-text">
-              仅在允许使用 Microsoft Dev Tunnel 的工作网络使用；开启后本机将允许已配对的手机访问。
+              仅在允许使用 Microsoft Dev Tunnel 的工作网络使用；开启后仅转发本机 Orca 单一 HTTP 端口，并强制校验隧道与端口均为仅本人私有访问。
             </p>
           </div>
         </details>
@@ -963,6 +1176,27 @@
             )
           }
         } catch {}
+      }
+
+      function clearLastMinted() {
+        lastMintedCache = null
+        try {
+          localStorage.removeItem(lastMintedKey)
+        } catch {}
+      }
+
+      function formatAccountDisplay(account, provider) {
+        if (!account) return { text: '', warn: false }
+        const nonMicrosoft = !!provider && !/microsoft|aad|entra/i.test(provider)
+        return {
+          text: nonMicrosoft ? `${account} (${provider} · 非微软账号)` : account,
+          warn: nonMicrosoft
+        }
+      }
+
+      function formatDeviceTime(ts) {
+        if (!Number.isFinite(ts) || ts <= 0) return ''
+        return formatClockTarget(ts)
       }
 
       function formatReadoutExpiry(ts, mode, activeTunnelName) {
@@ -1219,7 +1453,12 @@
         canvas.style.removeProperty('width')
         canvas.style.removeProperty('height')
         el('qrCard').hidden = true
-        el('copyCodeBtn').hidden = true
+        el('copyCodeDisclosure').hidden = true
+        el('copyCodeConfirmBox').hidden = true
+        el('revealCopyCodeBtn').hidden = false
+        const copyBtn = el('copyCodeBtn')
+        clearTimeout(Number(copyBtn.dataset.timer || 0))
+        copyBtn.textContent = '确认复制完整连接码'
       }
 
       function fitQr() {
@@ -1313,7 +1552,9 @@
               ? pairingUrl
               : ''
         currentQrCompact = size <= 75
-        el('copyCodeBtn').hidden = !currentPairingCode
+        el('copyCodeDisclosure').hidden = !currentPairingCode
+        el('copyCodeConfirmBox').hidden = true
+        el('revealCopyCodeBtn').hidden = false
         el('qrValidity').textContent = formatQrValidity(tokenExpiresAt, kind)
 
         if (kind === 'legacy') {
@@ -1322,9 +1563,9 @@
           el('qrStep2').hidden = true
         } else {
           el('qrStep1').textContent =
-            '首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。'
+            '首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」）扫码连接（勿用 iPhone 系统相机直接扫）。无法扫码时可展开上方文本连接码。'
           el('qrStep2').textContent =
-            '24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。'
+            '24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码，聊天记录全部保留。'
           el('qrStep2').hidden = false
         }
 
@@ -1351,7 +1592,10 @@
           namedTunnel = null,
           tunnelUrl = null,
           tunnelId = null,
-          tokenExpiresAt = null
+          tokenExpiresAt = null,
+          signedInAccount = null,
+          signedInProvider = null,
+          securityVerified = false
         } = result
 
         defaultName = defaultTunnelName || defaultName
@@ -1407,6 +1651,19 @@
 
         el('tunnelName').disabled = pending || runningNamed
         el('nameLockedHint').hidden = !runningNamed
+        el('resetTunnelBtn').disabled = pending || !nameOk
+        el('confirmResetBtn').disabled = pending
+
+        const accountInfo = formatAccountDisplay(signedInAccount, signedInProvider)
+        const accountMetaEl = el('accountMeta')
+        if (!isRunning && accountInfo.text) {
+          accountMetaEl.textContent = `账号：${accountInfo.text}`
+          accountMetaEl.title = accountInfo.text
+          accountMetaEl.classList.toggle('account-warn', accountInfo.warn)
+          accountMetaEl.hidden = false
+        } else {
+          accountMetaEl.hidden = true
+        }
 
         if (isRunning) {
           const activeName = namedTunnel || effectiveTunnelName()
@@ -1420,10 +1677,24 @@
           expiryEl.textContent = expiry.text
           expiryEl.classList.toggle('expiry-warn', expiry.expired)
 
+          const accountRow = el('accountRow')
+          if (accountInfo.text) {
+            const accountVal = el('activeAccountValue')
+            accountVal.textContent = accountInfo.text
+            accountVal.title = accountInfo.text
+            accountVal.classList.toggle('account-warn', accountInfo.warn)
+            accountRow.hidden = false
+          } else {
+            accountRow.hidden = true
+          }
+          el('securityRow').hidden = !securityVerified
+
           const refreshBtn = el('refreshCodeBtn')
           refreshBtn.classList.toggle('btn-primary', expiry.expired)
           refreshBtn.classList.toggle('btn-secondary', !expiry.expired)
         } else {
+          el('accountRow').hidden = true
+          el('securityRow').hidden = true
           el('activeTokenExpiry').classList.remove('expiry-warn')
           el('refreshCodeBtn').classList.remove('btn-primary')
           el('refreshCodeBtn').classList.add('btn-secondary')
@@ -1486,7 +1757,7 @@
         const id = ++generation
         poll++
         refreshing = false
-        if (name === 'stop') clearQr()
+        if (name === 'stop' || name === 'resetNamed') clearQr()
         if (lastStatus) render(lastStatus)
         schedulePoll()
         try {
@@ -1497,7 +1768,9 @@
           if (name === 'login' && result?.signedIn) {
             effectiveAction = lastAction.name
             const resumeInput =
-              lastAction.name === 'connectNamed' || lastAction.name === 'startNamed'
+              lastAction.name === 'connectNamed' ||
+              lastAction.name === 'startNamed' ||
+              lastAction.name === 'resetNamed'
                 ? { ...lastAction.input, name: lastAction.input?.name || effectiveTunnelName() }
                 : lastAction.input
             result = await orca.plugin.request(lastAction.name, resumeInput, {
@@ -1509,6 +1782,13 @@
 
           if (result?.error) {
             inlineError = result.error
+          } else if (effectiveAction === 'resetNamed' && result?.ok) {
+            clearLastMinted()
+            const fb = el('resetFeedback')
+            fb.textContent = result.alreadyAbsent
+              ? '该固定通道已清理（未发现旧通道），下次开启将创建新通道与连接码。'
+              : '固定通道已重置，所有旧 24 小时连接码已立即失效。'
+            fb.hidden = false
           } else if (result?.bits) {
             if (effectiveAction === 'connectNamed') {
               recordLastMinted(
@@ -1607,14 +1887,219 @@
         }
       })
 
+      let devicesBusy = false
+
+      function scopeLabel(scope) {
+        if (scope === 'mobile') return '手机'
+        if (scope === 'runtime') return '远程 Orca'
+        return '其他'
+      }
+
+      function renderDevicesList(list) {
+        const container = el('devicesList')
+        while (container.firstChild) {
+          container.removeChild(container.firstChild)
+        }
+        if (!Array.isArray(list) || list.length === 0) {
+          container.hidden = true
+          return
+        }
+        for (const item of list) {
+          const row = document.createElement('div')
+          row.className = 'device-row'
+
+          const head = document.createElement('div')
+          head.className = 'device-head'
+
+          const info = document.createElement('div')
+          info.className = 'device-info'
+
+          const titleLine = document.createElement('div')
+          titleLine.className = 'device-title-line'
+
+          const nameSpan = document.createElement('span')
+          nameSpan.className = 'device-name truncate'
+          nameSpan.textContent = item.name || '未命名设备'
+          nameSpan.title = item.name || item.deviceId
+
+          const scopeSpan = document.createElement('span')
+          scopeSpan.className = 'device-scope'
+          scopeSpan.textContent = scopeLabel(item.scope)
+
+          titleLine.appendChild(nameSpan)
+          titleLine.appendChild(scopeSpan)
+          info.appendChild(titleLine)
+
+          const meta = document.createElement('div')
+          meta.className = 'device-meta tabular'
+          const seen = formatDeviceTime(item.lastSeenAt)
+          const paired = formatDeviceTime(item.pairedAt)
+          meta.textContent = seen
+            ? `最近活跃：${seen}`
+            : paired
+              ? `配对时间：${paired}`
+              : '已配对设备'
+          info.appendChild(meta)
+
+          const actions = document.createElement('div')
+          actions.className = 'device-actions'
+
+          const revokeBtn = document.createElement('button')
+          revokeBtn.type = 'button'
+          revokeBtn.className = 'inline-btn'
+          revokeBtn.textContent = '吊销'
+
+          const confirmWrap = document.createElement('div')
+          confirmWrap.className = 'device-actions'
+          confirmWrap.hidden = true
+
+          const cancelBtn = document.createElement('button')
+          cancelBtn.type = 'button'
+          cancelBtn.className = 'inline-btn'
+          cancelBtn.textContent = '取消'
+
+          const confirmBtn = document.createElement('button')
+          confirmBtn.type = 'button'
+          confirmBtn.className = 'btn btn-danger btn-sm'
+          confirmBtn.textContent = '确认吊销'
+
+          revokeBtn.onclick = () => {
+            revokeBtn.hidden = true
+            confirmWrap.hidden = false
+          }
+          cancelBtn.onclick = () => {
+            confirmWrap.hidden = true
+            revokeBtn.hidden = false
+          }
+          confirmBtn.onclick = async () => {
+            if (devicesBusy) return
+            devicesBusy = true
+            confirmBtn.disabled = true
+            cancelBtn.disabled = true
+            const statusEl = el('devicesStatus')
+            statusEl.className = 'helper-text'
+            statusEl.textContent = '正在吊销设备…'
+            statusEl.hidden = false
+            try {
+              const res = await orca.plugin.request(
+                'revokeDevice',
+                { deviceId: item.deviceId },
+                { timeoutMs: 15000 }
+              )
+              if (res?.error) {
+                statusEl.className = 'feedback-err'
+                statusEl.textContent = res.error
+                confirmBtn.disabled = false
+                cancelBtn.disabled = false
+                return
+              }
+              devicesBusy = false
+              await loadDevices('已吊销该设备，正在刷新列表…')
+              return
+            } catch {
+              statusEl.className = 'feedback-err'
+              statusEl.textContent = '吊销设备失败，请重试。'
+              confirmBtn.disabled = false
+              cancelBtn.disabled = false
+            } finally {
+              devicesBusy = false
+            }
+          }
+
+          confirmWrap.appendChild(cancelBtn)
+          confirmWrap.appendChild(confirmBtn)
+          actions.appendChild(revokeBtn)
+          actions.appendChild(confirmWrap)
+
+          head.appendChild(info)
+          head.appendChild(actions)
+          row.appendChild(head)
+          container.appendChild(row)
+        }
+        container.hidden = false
+      }
+
+      async function loadDevices(prefixMessage = '') {
+        if (devicesBusy) return
+        devicesBusy = true
+        const btn = el('loadDevicesBtn')
+        const statusEl = el('devicesStatus')
+        btn.disabled = true
+        statusEl.className = 'helper-text'
+        statusEl.textContent = prefixMessage || '正在读取已配对设备…'
+        statusEl.hidden = false
+        try {
+          const res = await orca.plugin.request('devices', {}, { timeoutMs: 15000 })
+          if (res?.error) {
+            statusEl.className = 'feedback-err'
+            statusEl.textContent = res.error
+            renderDevicesList([])
+            return
+          }
+          const list = Array.isArray(res?.devices) ? res.devices : []
+          btn.textContent = '刷新已配对设备'
+          if (list.length === 0) {
+            statusEl.className = 'helper-text'
+            statusEl.textContent = '当前没有已配对的设备。'
+            renderDevicesList([])
+          } else {
+            statusEl.className = 'helper-text'
+            statusEl.textContent = `共 ${list.length} 台已配对设备`
+            renderDevicesList(list)
+          }
+        } catch {
+          statusEl.className = 'feedback-err'
+          statusEl.textContent = '读取已配对设备失败，请重试。'
+          renderDevicesList([])
+        } finally {
+          devicesBusy = false
+          btn.disabled = false
+        }
+      }
+
       el('copyUrlBtn').onclick = () =>
         copyText(el('activeTunnelUrl').textContent, el('copyUrlBtn'), '已复制')
 
+      el('revealCopyCodeBtn').onclick = () => {
+        el('revealCopyCodeBtn').hidden = true
+        el('copyCodeConfirmBox').hidden = false
+      }
+
       el('copyCodeBtn').onclick = () =>
-        copyText(currentPairingCode, el('copyCodeBtn'), '已复制')
+        copyText(currentPairingCode, el('copyCodeBtn'), '已复制（请尽快清空剪贴板）')
+
+      el('resetTunnelBtn').onclick = () => {
+        if (!validateNameInput()) {
+          return
+        }
+        const name = effectiveTunnelName()
+        el('resetFeedback').hidden = true
+        el('resetConfirmText').textContent =
+          `确认重置固定通道「${name}」？将先停止转发并删除旧通道，所有已生成的 24 小时连接码将立即失效。`
+        el('resetConfirmBox').hidden = false
+      }
+
+      el('cancelResetBtn').onclick = () => {
+        el('resetConfirmBox').hidden = true
+      }
+
+      el('confirmResetBtn').onclick = () => {
+        if (!validateNameInput()) {
+          return
+        }
+        const name = effectiveTunnelName()
+        el('resetConfirmBox').hidden = true
+        el('resetFeedback').hidden = true
+        lastAction = { name: 'resetNamed', input: { name }, qrKind: null }
+        run('resetNamed', { name })
+      }
+
+      el('loadDevicesBtn').onclick = () => loadDevices()
 
       el('tunnelName').addEventListener('input', () => {
         inlineError = ''
+        el('resetConfirmBox').hidden = true
+        el('resetFeedback').hidden = true
         validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
       })
@@ -1623,6 +2108,8 @@
         const value = el('nameSuggestBtn').dataset.value || ''
         if (!value) return
         el('tunnelName').value = value
+        el('resetConfirmBox').hidden = true
+        el('resetFeedback').hidden = true
         validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
       }

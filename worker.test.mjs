@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
@@ -6,15 +8,30 @@ import {
   connectTokenClaims,
   controller,
   defaultTunnelName,
+  executable,
   extractToken,
   localOffer,
   parseCliJson,
+  parseSignedInAccount,
   payload,
+  redactSensitive,
   tunnelHost,
   tunnelTarget,
-  validateTunnelName
+  validateTunnelName,
+  verifySinglePort,
+  verifyStrictPrivateAcl
 } from './worker.mjs'
 import qr from './qr.mjs'
+
+const privateShow = (tunnelId = 'sample.use', portNumber = 6768, extra = {}) =>
+  JSON.stringify({
+    tunnel: {
+      tunnelId,
+      ports: [{ portNumber, protocol: 'http' }],
+      accessControl: [],
+      ...extra
+    }
+  })
 
 const host = 'sample-6768.use.devtunnels.ms'
 const clientId = '00000000-0000-4000-8000-000000000001'
@@ -75,6 +92,10 @@ test('one click only mints connect for the private process and refuses wider or 
     async (args) => {
       if (args[0] === 'user') {
         return loggedIn ? 'signed in' : 'not logged in'
+      }
+      if (args[0] === 'show') {
+        assert.deepEqual(args, ['show', 'sample.use', '--json'])
+        return privateShow('sample.use')
       }
       assert.deepEqual(args, ['token', 'sample.use', '--scopes', 'connect', '--json'])
       if (refused) {
@@ -174,7 +195,10 @@ test('start is exclusive, handles split CLI output, returns an offline matrix an
   assert.ok((await tunnel.code(null)).error)
 })
 
-function simulated(run = async ([command]) => (command === 'user' ? 'signed in' : token())) {
+function simulated(
+  run = async ([command, target]) =>
+    command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
+) {
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
@@ -211,9 +235,12 @@ test('close before address keeps the first safe diagnostic, including a split fi
 test('host exit beats a late token error and does not restart on duplicate requests', async () => {
   const pending = Promise.withResolvers()
   const requested = Promise.withResolvers()
-  const { child, tunnel } = simulated(async ([command]) => {
+  const { child, tunnel } = simulated(async ([command, target]) => {
     if (command === 'user') {
       return 'signed in'
+    }
+    if (command === 'show') {
+      return privateShow(target)
     }
     requested.resolve()
     return pending.promise
@@ -287,7 +314,8 @@ test('a late invalid offer cannot mask a host exit during port verification', as
       return { available: false }
     },
     () => child,
-    async ([command]) => (command === 'user' ? 'signed in' : token())
+    async ([command, target]) =>
+      command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
   )
   await tunnel.start()
   child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
@@ -365,7 +393,8 @@ test('connect drains a split final HTTP failure after exit and ignores stale chi
       }
       return current
     },
-    async ([command]) => (command === 'user' ? 'signed in' : token())
+    async ([command, target]) =>
+      command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
   )
   const first = await tunnel.connect()
   assert.equal(
@@ -545,6 +574,7 @@ test('uses real tunnel ID from Ready line and parses JSON or multiline token out
     },
     async (args) => {
       if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(realTarget)
       seenArgs = args
       return JSON.stringify({ tunneldId: realTarget, scope: 'connect', token: realJwt })
     }
@@ -572,6 +602,8 @@ test('named tunnel creates private tunnel when show returns not found, adds port
   const cliCalls = []
   let launchArgs = null
   let kills = 0
+  let createdOnServer = false
+  let portAddedOnServer = false
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
     stderr: new EventEmitter(),
@@ -597,14 +629,25 @@ test('named tunnel creates private tunnel when show returns not found, adds port
       assert.ok(!args.includes('-a'), 'must never pass -a')
       if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') {
-        throw Object.assign(new Error('Command failed'), {
-          stderr: `Tunnel not found: ${name}\r\n`
+        if (!createdOnServer) {
+          throw Object.assign(new Error('Command failed'), {
+            stderr: `Tunnel not found: ${name}\r\n`
+          })
+        }
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: fullId,
+            ports: portAddedOnServer ? [{ portNumber: 6768, protocol: 'http' }] : [],
+            accessControl: []
+          }
         })
       }
       if (args[0] === 'create') {
+        createdOnServer = true
         return JSON.stringify({ tunnel: { tunnelId: fullId, ports: [], accessControl: [] } })
       }
       if (args[0] === 'port') {
+        portAddedOnServer = true
         return JSON.stringify({ portNumber: 6768, protocol: 'http' })
       }
       if (args[0] === 'token') {
@@ -619,6 +662,7 @@ test('named tunnel creates private tunnel when show returns not found, adds port
     ['show', name, '--json'],
     ['create', name, '--expiration', '30d', '--json'],
     ['port', 'create', name, '-p', '6768', '--protocol', 'http', '--json'],
+    ['show', name, '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
   assert.deepEqual(launchArgs, ['6768', name])
@@ -732,6 +776,7 @@ test('named tunnel reuses running host without respawning and refreshes 24h toke
     ['user', 'show'],
     ['show', name, '--json'],
     ['token', fullId, '--scopes', 'connect', '--json'],
+    ['show', name, '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
   tunnel.stop()
@@ -783,6 +828,7 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show, creat
         })}`
       }
       if (args[0] === 'create') {
+        showReturnsFound = true
         return `${banner}${JSON.stringify({
           tunnel: { tunnelId: fullId, ports: [], accessControl: [] }
         })}`
@@ -1132,3 +1178,660 @@ test('diagnostic recognizes AADSTS and expired token/login/session errors as aut
     assert.match(res.error, /仅电脑需要登录，手机无需登录/)
   }
 })
+
+test('verifySinglePort and namedFlow fail closed on extra ports, wrong protocol, or malformed ports', async () => {
+  // Direct unit checks on verifySinglePort
+  assert.deepEqual(
+    verifySinglePort({ ports: [{ portNumber: 6768, protocol: 'http' }] }, '6768'),
+    { ok: true, needsPortCreate: false }
+  )
+  assert.deepEqual(verifySinglePort({ ports: [] }, '6768', { allowEmpty: true }), {
+    ok: true,
+    needsPortCreate: true
+  })
+  assert.ok(verifySinglePort({ ports: [] }, '6768', { allowEmpty: false }).error)
+  assert.ok(verifySinglePort({ ports: undefined }, '6768', { allowEmpty: true }).error)
+  assert.ok(verifySinglePort({ ports: '6768' }, '6768', { allowEmpty: true }).error)
+  assert.match(
+    verifySinglePort(
+      {
+        ports: [
+          { portNumber: 6768, protocol: 'http' },
+          { portNumber: 3000, protocol: 'http' },
+          { portNumber: 8080, protocol: 'http' }
+        ]
+      },
+      '6768',
+      { allowEmpty: true }
+    ).error,
+    /3000、8080.*重置通道/
+  )
+  for (const badProto of ['https', 'auto', '', undefined, null]) {
+    assert.match(
+      verifySinglePort({ ports: [{ portNumber: 6768, protocol: badProto }] }, '6768').error,
+      /协议不符合安全要求/
+    )
+  }
+
+  // End-to-end namedFlow refuses extra foreign port without launching host
+  let launched = false
+  const extraPortTunnel = controller(
+    async () => result(),
+    () => {
+      launched = true
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'orca-extra.use',
+            accessControl: [],
+            ports: [
+              { portNumber: 6768, protocol: 'http' },
+              { portNumber: 9222, protocol: 'http' }
+            ]
+          }
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const extraRes = await extraPortTunnel.connectNamed('orca-extra')
+  assert.match(extraRes.error, /9222.*重置通道/)
+  assert.equal(launched, false)
+  assert.equal(extraPortTunnel.status().active, false)
+
+  // End-to-end namedFlow refuses wrong protocol (https) without launching host
+  const wrongProtoTunnel = controller(
+    async () => result(),
+    () => {
+      launched = true
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'orca-https.use',
+            accessControl: [],
+            ports: [{ portNumber: 6768, protocol: 'https' }]
+          }
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const protoRes = await wrongProtoTunnel.connectNamed('orca-https')
+  assert.match(protoRes.error, /须为 http/)
+  assert.equal(launched, false)
+})
+
+test('verifyStrictPrivateAcl fails closed on tunnel and port non-deny ACLs or missing accessControl', async () => {
+  // Valid private configurations: empty tunnel ACL, omitted/empty/deny-only port ACL
+  assert.equal(
+    verifyStrictPrivateAcl({
+      tunnelId: 'a.use',
+      accessControl: [],
+      ports: [{ portNumber: 6768, protocol: 'http' }]
+    }),
+    null
+  )
+  assert.equal(
+    verifyStrictPrivateAcl({
+      tunnelId: 'a.use',
+      accessControl: [{ type: 'Anonymous', isDeny: true, scopes: ['connect'] }],
+      ports: [
+        {
+          portNumber: 6768,
+          protocol: 'http',
+          accessControl: [{ type: 'Organization', isDeny: true, scopes: ['connect'] }]
+        }
+      ]
+    }),
+    null
+  )
+
+  // Missing or non-array top-level accessControl -> fail closed
+  for (const badInfo of [
+    null,
+    {},
+    { tunnelId: 'a.use' },
+    { tunnelId: 'a.use', accessControl: null },
+    { tunnelId: 'a.use', accessControl: {} },
+    { tunnelId: 'a.use', accessControl: 'none' }
+  ]) {
+    assert.ok(verifyStrictPrivateAcl(badInfo), `expected fail-closed for ${JSON.stringify(badInfo)}`)
+  }
+
+  // Any non-deny tunnel-level ACE -> fail closed
+  for (const [ace, expected] of [
+    [{ type: 'Anonymous', scopes: ['connect'] }, /匿名访问/],
+    [{ type: 'Organization', subjects: ['tenant-1'], scopes: ['connect'] }, /组织或租户/],
+    [{ type: 'Org', subjects: ['tenant-1'], scopes: ['connect'] }, /组织或租户/],
+    [{ type: 'Tenant', subjects: ['tenant-1'], scopes: ['connect'] }, /组织或租户/],
+    [{ type: 'Users', subjects: ['bob@example.com'], scopes: ['connect'] }, /非仅本人/],
+    [{ type: 'Groups', subjects: ['eng-all'], scopes: ['connect'] }, /非仅本人/],
+    [{ type: 'Domains', subjects: ['contoso.com'], scopes: ['connect'] }, /非仅本人/],
+    [{ type: 'IPAddressRanges', subjects: ['0.0.0.0/0'], scopes: ['connect'] }, /非仅本人/],
+    [{ scopes: ['connect'] }, /未知访问控制规则/],
+    ['bad-entry', /格式异常/]
+  ]) {
+    const err = verifyStrictPrivateAcl({
+      tunnelId: 'a.use',
+      accessControl: [ace],
+      ports: [{ portNumber: 6768, protocol: 'http' }]
+    })
+    assert.match(err, expected)
+    assert.doesNotMatch(err, /tenant-1|bob@example\.com|eng-all|contoso\.com/)
+  }
+
+  // Port-level non-deny ACE or malformed port.accessControl -> fail closed
+  for (const [portAcl, expected] of [
+    [[{ type: 'Anonymous', scopes: ['connect'] }], /端口 6768已开启匿名访问/],
+    [[{ type: 'Organization', subjects: ['msft'], scopes: ['connect'] }], /端口 6768已对组织或租户/],
+    [[{ type: 'Users', subjects: ['other@example.com'], scopes: ['connect'] }], /端口 6768存在非仅本人/],
+    ['not-an-array', /端口访问控制列表/]
+  ]) {
+    const err = verifyStrictPrivateAcl({
+      tunnelId: 'a.use',
+      accessControl: [],
+      ports: [{ portNumber: 6768, protocol: 'http', accessControl: portAcl }]
+    })
+    assert.match(err, expected)
+    assert.doesNotMatch(err, /msft|other@example\.com/)
+  }
+})
+
+test('post-setup show re-verification and ephemeral/refresh tamper checks fail closed', async () => {
+  // Case 1: existing empty named tunnel adds port, then post-setup show catches unsafe port ACL -> refuses to host
+  let launched = false
+  let showCount = 0
+  const cliCalls = []
+  const postSetupFail = controller(
+    async () => result(),
+    () => {
+      launched = true
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      cliCalls.push(args)
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') {
+        showCount++
+        if (showCount === 1) {
+          return JSON.stringify({
+            tunnel: { tunnelId: 'orca-empty.use', ports: [], accessControl: [] }
+          })
+        }
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'orca-empty.use',
+            accessControl: [],
+            ports: [
+              {
+                portNumber: 6768,
+                protocol: 'http',
+                accessControl: [{ type: 'Anonymous', scopes: ['connect'] }]
+              }
+            ]
+          }
+        })
+      }
+      if (args[0] === 'port') return JSON.stringify({ portNumber: 6768, protocol: 'http' })
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const postRes = await postSetupFail.startNamed({ name: 'orca-empty' })
+  assert.match(postRes.error, /端口 6768已开启匿名访问/)
+  assert.equal(launched, false)
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', 'orca-empty', '--json'],
+    ['port', 'create', 'orca-empty', '-p', '6768', '--protocol', 'http', '--json'],
+    ['show', 'orca-empty', '--json']
+  ])
+
+  // Case 2: ephemeral connect() stops host and refuses token when show detects org-wide ACL
+  let killed = 0
+  const ephemChild = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      killed++
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const ephemUnsafe = controller(
+    async () => result(),
+    () => {
+      queueMicrotask(() => {
+        ephemChild.stdout.emit('data', `https://${host}/\r\n`)
+        ephemChild.stdout.emit('data', 'Ready to accept connections for tunnel: sample.use\r\n')
+      })
+      return ephemChild
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'sample.use',
+            ports: [{ portNumber: 6768, protocol: 'http' }],
+            accessControl: [{ type: 'Organization', scopes: ['connect'] }]
+          }
+        })
+      }
+      throw new Error(`must not mint token: ${args.join(' ')}`)
+    }
+  )
+  const ephemRes = await ephemUnsafe.connect()
+  assert.match(ephemRes.error, /组织或租户/)
+  assert.equal(killed, 1)
+  assert.equal(ephemUnsafe.status().active, false)
+
+  // Case 3: running named tunnel tampered out-of-band is stopped on refresh
+  let tamper = false
+  let namedKills = 0
+  const namedChild = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      namedKills++
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const namedTamper = controller(
+    async () => result(),
+    () => {
+      queueMicrotask(() => {
+        namedChild.stdout.emit('data', 'https://tamper1-6768.use.devtunnels.ms/\r\n')
+        namedChild.stdout.emit('data', 'Ready to accept connections for tunnel: orca-tamper.use\r\n')
+      })
+      return namedChild
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'orca-tamper.use',
+            accessControl: tamper ? [{ type: 'Anonymous', scopes: ['connect'] }] : [],
+            ports: [{ portNumber: 6768, protocol: 'http' }]
+          }
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const started = await namedTamper.startNamed({ name: 'orca-tamper' })
+  assert.ok(started.sessionId)
+  assert.equal(namedTamper.status().securityVerified, true)
+  assert.equal(namedTamper.status().signedInAccount, 'huazha@microsoft.com')
+  assert.equal(namedTamper.status().signedInProvider, 'Microsoft')
+
+  tamper = true
+  const refreshRes = await namedTamper.connectNamed({ name: 'orca-tamper', showQr: true })
+  assert.match(refreshRes.error, /匿名访问/)
+  assert.equal(namedKills, 1)
+  assert.equal(namedTamper.status().active, false)
+  assert.equal(namedTamper.status().securityVerified, false)
+})
+
+test('connectTokenClaims enforces strict scope, exp, nbf, iat, and exact port bounds', () => {
+  const offer = localOffer(result())
+  const nowSec = Math.floor(Date.now() / 1000)
+
+  // Valid string/array single-port claims and valid nbf/iat
+  assert.ok(
+    connectTokenClaims(
+      offer,
+      host,
+      token({ portNumber: '6768', tunnelPorts: ['6768'], nbf: nowSec - 10, iat: nowSec - 10 })
+    )
+  )
+  assert.ok(connectTokenClaims(offer, host, token({ tunnelPorts: [6768], scopes: ['connect'] })))
+
+  for (const bad of [
+    { scp: 'connect host' },
+    { scp: 'host' },
+    { scp: ['connect'] },
+    { scopes: ['connect', 'host'] },
+    { scopes: [] },
+    { exp: -1 },
+    { exp: nowSec - 5 },
+    { exp: 9999999999999 },
+    { exp: '4102444800' },
+    { nbf: nowSec + 600 },
+    { nbf: -5 },
+    { nbf: '1000' },
+    { iat: 4102444801 },
+    { portNumber: '' },
+    { portNumber: null },
+    { portNumber: '06768' },
+    { portNumber: 6769 },
+    { tunnelPorts: [] },
+    { tunnelPorts: [6768, 6768] },
+    { tunnelPorts: ['6768', '7000'] },
+    { tunnelPorts: '' }
+  ]) {
+    assert.throws(
+      () => connectTokenClaims(offer, host, token(bad)),
+      `expected reject for claims: ${JSON.stringify(bad)}`
+    )
+  }
+})
+
+test('parseSignedInAccount parses accounts/providers and rejects empty or unknown user output', async () => {
+  assert.deepEqual(parseSignedInAccount('Logged in as huazha@microsoft.com using Microsoft.'), {
+    signedIn: true,
+    account: 'huazha@microsoft.com',
+    provider: 'Microsoft'
+  })
+  assert.deepEqual(
+    parseSignedInAccount(
+      'You are using an older version.\r\nLogged in as octocat using GitHub.\r\n'
+    ),
+    { signedIn: true, account: 'octocat', provider: 'GitHub' }
+  )
+  assert.equal(parseSignedInAccount(''), null)
+  assert.equal(parseSignedInAccount('Welcome to dev tunnels!\r\nPlease update.'), null)
+  assert.ok(parseSignedInAccount('Not logged in.').error)
+  assert.ok(parseSignedInAccount('Logged out').error)
+
+  // Unknown user show output must fail closed rather than proceed
+  let launched = false
+  const unknownUser = controller(
+    async () => result(),
+    () => {
+      launched = true
+      throw new Error('must not launch')
+    },
+    async () => 'Welcome to dev tunnels! Unknown status.'
+  )
+  const res = await unknownUser.connect()
+  assert.match(res.error, /未读取到当前电脑的微软登录状态/)
+  assert.equal(launched, false)
+})
+
+test('executable rejects relative, dot, drive-relative, traversal, and UNC PATH entries', () => {
+  const present = new Set([
+    'C:\\Tools\\devtunnel.exe',
+    'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Links\\orca.exe',
+    '.\\devtunnel.exe',
+    '\\Windows\\devtunnel.exe',
+    '\\\\evil\\share\\devtunnel.exe',
+    'C:\\Tools\\..\\Evil\\devtunnel.exe'
+  ])
+  const exists = (p) => present.has(p)
+
+  // Poisoned relative / UNC / traversal entries before legitimate drive-rooted PATH entry must be skipped
+  const resolved = executable('devtunnel.exe', {
+    platform: 'win32',
+    env: {
+      PATH: '.;relative\\bin;\\Windows;\\\\evil\\share;C:\\Tools\\..\\Evil;"C:\\Tools"'
+    },
+    exists
+  })
+  assert.equal(resolved, 'C:\\Tools\\devtunnel.exe')
+
+  // Fallback to well-known WinGet Links via LOCALAPPDATA when PATH is empty
+  const wingetOrca = executable('orca.exe', {
+    platform: 'win32',
+    env: { PATH: '', LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+    exists
+  })
+  assert.equal(wingetOrca, 'C:\\Users\\alice\\AppData\\Local\\Microsoft\\WinGet\\Links\\orca.exe')
+
+  // Rejects only-relative/UNC PATH and unsafe executable names
+  assert.throws(() =>
+    executable('devtunnel.exe', {
+      platform: 'win32',
+      env: { PATH: '.;\\Windows;\\\\evil\\share' },
+      exists
+    })
+  )
+  assert.throws(() =>
+    executable('..\\devtunnel.exe', { platform: 'win32', env: { PATH: 'C:\\Tools' }, exists })
+  )
+})
+
+test('resetNamed stops running host (with forceKill fallback), deletes tunnel, and handles not found', async () => {
+  const name = 'orca-reset-box'
+  const cliCalls = []
+  const killedPids = []
+  let deleteNotFound = false
+  let stuckChild = false
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = Object.assign(new EventEmitter(), {
+        pid: 42424,
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() {
+          if (!stuckChild) {
+            queueMicrotask(() => this.emit('close', 0))
+            return true
+          }
+          return false
+        }
+      })
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'https://rst12345-6768.use.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${name}.use\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      cliCalls.push(args)
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(`${name}.use`)
+      if (args[0] === 'delete') {
+        if (deleteNotFound) {
+          throw Object.assign(new Error('not found'), { stderr: 'Tunnel not found' })
+        }
+        return 'Deleted'
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    },
+    async () => ({ ok: true, result: { devices: [] } }),
+    async (pid) => {
+      killedPids.push(pid)
+    }
+  )
+
+  await tunnel.startNamed({ name })
+  assert.equal(tunnel.status().active, true)
+
+  // Invalid tunnel name does not disturb running session
+  const invalid = await tunnel.resetNamed({ name: 'BAD_NAME' })
+  assert.ok(invalid.error)
+  assert.equal(tunnel.status().active, true)
+
+  // Valid reset stops active host and deletes named tunnel with --force
+  const resetOk = await tunnel.resetNamed({ name })
+  assert.deepEqual(resetOk, { ok: true, tunnelName: name, alreadyAbsent: false })
+  assert.equal(tunnel.status().active, false)
+  assert.equal(tunnel.status().statusKind, 'stopped')
+  assert.deepEqual(cliCalls.at(-1), ['delete', name, '--force'])
+
+  // Resetting when tunnel is already absent succeeds cleanly
+  deleteNotFound = true
+  const resetAbsent = await tunnel.resetNamed({ name })
+  assert.deepEqual(resetAbsent, { ok: true, tunnelName: name, alreadyAbsent: true })
+
+  // When kill() returns false, fallback killPid is invoked with child pid
+  stuckChild = true
+  await tunnel.startNamed({ name })
+  tunnel.stop()
+  assert.deepEqual(killedPids, [42424])
+})
+
+test('devices and revokeDevice validate IDs, strip secrets, and never poison tunnel status', async () => {
+  const orcaCalls = []
+  let failOrca = false
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = Object.assign(new EventEmitter(), {
+        stdout: new EventEmitter(),
+        stderr: new EventEmitter(),
+        kill() {
+          this.emit('close', 0)
+          return true
+        }
+      })
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'https://dev12345-6768.use.devtunnels.ms/\r\n')
+        child.stdout.emit('data', 'Ready to accept connections for tunnel: orca-dev.use\r\n')
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') return privateShow('orca-dev.use')
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    },
+    async (args) => {
+      orcaCalls.push(args)
+      if (failOrca) {
+        throw new Error('sensitive stderr secret')
+      }
+      if (args[1] === 'devices') {
+        return {
+          ok: true,
+          result: {
+            devices: [
+              {
+                deviceId: 'c8e3c970-6ef5-4b8b-ae83-a9aa017c449d',
+                name: `iPhone ${mobile.deviceToken}`,
+                scope: 'mobile',
+                pairedAt: 1797749366595,
+                lastSeenAt: 1797763832412,
+                deviceToken: mobile.deviceToken,
+                publicKeyB64: mobile.publicKeyB64
+              },
+              {
+                deviceId: '--bad-flag',
+                name: 'Injected',
+                scope: 'mobile'
+              }
+            ]
+          }
+        }
+      }
+      if (args[1] === 'revoke') {
+        return { ok: true }
+      }
+      throw new Error(`Unexpected orca args: ${args.join(' ')}`)
+    }
+  )
+
+  await tunnel.startNamed({ name: 'orca-dev' })
+  assert.equal(tunnel.status().statusKind, 'running')
+
+  const listed = await tunnel.devices()
+  assert.equal(listed.devices.length, 1)
+  assert.deepEqual(Object.keys(listed.devices[0]).sort(), [
+    'deviceId',
+    'lastSeenAt',
+    'name',
+    'pairedAt',
+    'scope'
+  ])
+  assert.doesNotMatch(JSON.stringify(listed), new RegExp(mobile.deviceToken))
+  assert.doesNotMatch(JSON.stringify(listed), /publicKeyB64/)
+  assert.deepEqual(orcaCalls[0], ['pair', 'devices', '--environment', 'local', '--json'])
+
+  // Invalid device IDs rejected without calling CLI
+  for (const badId of ['', '   ', '--help', '../etc', 'id with space', 'a;whoami']) {
+    const res = await tunnel.revokeDevice({ deviceId: badId })
+    assert.ok(res.error, `expected error for deviceId=${badId}`)
+  }
+  assert.equal(orcaCalls.length, 1)
+
+  const revoked = await tunnel.revokeDevice({
+    deviceId: 'c8e3c970-6ef5-4b8b-ae83-a9aa017c449d'
+  })
+  assert.deepEqual(revoked, { ok: true, deviceId: 'c8e3c970-6ef5-4b8b-ae83-a9aa017c449d' })
+  assert.deepEqual(orcaCalls[1], [
+    'pair',
+    'revoke',
+    'c8e3c970-6ef5-4b8b-ae83-a9aa017c449d',
+    '--environment',
+    'local',
+    '--json'
+  ])
+
+  // CLI failure in devices/revoke must not poison running tunnel status or leak stderr
+  failOrca = true
+  const errDevices = await tunnel.devices()
+  assert.ok(errDevices.error && !errDevices.error.includes('sensitive'))
+  assert.equal(tunnel.status().statusKind, 'running')
+  tunnel.stop()
+})
+
+test('redactSensitive strips JWTs, pairing codes, deviceTokens, publicKeyB64, and auth headers', () => {
+  const jwt = token()
+  const v2 = connectPayload(localOffer(result()), host, jwt)
+  const sample = [
+    `payload=${v2}`,
+    `url=orca://pair?code=abcDEF123_-xyz`,
+    `jwt=${jwt}`,
+    `tok=${mobile.deviceToken}`,
+    `pub=${mobile.publicKeyB64}`,
+    `X-Tunnel-Authorization: tunnel ${jwt}`,
+    `Authorization: Bearer ${jwt}`,
+    'HTTP 502'
+  ].join('\n')
+  const clean = redactSensitive(sample)
+  assert.doesNotMatch(clean, /orca-devtunnel:v2:/)
+  assert.doesNotMatch(clean, /orca:\/\/pair\?code=/)
+  assert.doesNotMatch(clean, /fake\./)
+  assert.doesNotMatch(clean, new RegExp(mobile.deviceToken))
+  assert.doesNotMatch(clean, /AQEBAQEBAQEBAQ/)
+  assert.match(clean, /HTTP 502/)
+})
+
+test('panel/index.html passes script syntax, DOM ID integrity, and watchdog/security invariants', () => {
+  const htmlPath = fileURLToPath(new URL('./panel/index.html', import.meta.url))
+  const html = readFileSync(htmlPath, 'utf8')
+  const scriptMatch = /<script>([\s\S]*?)<\/script>/i.exec(html)
+  assert.ok(scriptMatch, 'expected inline <script> block in panel/index.html')
+  const script = scriptMatch[1]
+
+  // Valid JavaScript syntax
+  assert.doesNotThrow(() => new Function(script))
+
+  // Zero unsafe HTML sinks or blocking dialogs
+  assert.doesNotMatch(script, /\b(?:innerHTML|outerHTML|insertAdjacentHTML)\b/)
+  assert.doesNotMatch(script, /\b(?:window\.)?confirm\s*\(/)
+
+  // Zero localStorage writes inside render()
+  const renderMatch = /function render\([\s\S]*?\n      \}/m.exec(script)
+  assert.ok(renderMatch, 'expected render() function')
+  assert.doesNotMatch(renderMatch[0], /localStorage\.setItem/)
+
+  // refresh() must NOT poll devices()
+  const refreshMatch = /async function refresh\([\s\S]*?\n      \}/m.exec(script)
+  assert.ok(refreshMatch, 'expected refresh() function')
+  assert.doesNotMatch(refreshMatch[0], /'devices'|"devices"/)
+
+  // Copy full pairing code confirmation box is hidden by default in HTML
+  assert.match(html, /id="copyCodeConfirmBox"[^>]*\bhidden\b/)
+
+  // Every el('...') DOM ID referenced by script must exist in HTML
+  const definedIds = new Set([...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]))
+  const referencedIds = [...new Set([...script.matchAll(/\bel\('([^']+)'\)/g)].map((m) => m[1]))]
+  assert.ok(referencedIds.length > 0)
+  for (const id of referencedIds) {
+    assert.ok(definedIds.has(id), `panel/index.html missing DOM element id="${id}"`)
+  }
+})
+

@@ -7,15 +7,19 @@ import { existsSync } from 'node:fs'
 import { isAbsolute, join, delimiter } from 'node:path'
 import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
-import { boundedLine, diagnosticFields } from './host-output.mjs'
+import { boundedLine, diagnosticFields, redactSensitive } from './host-output.mjs'
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
 const tunnelNamePattern = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/
+const deviceIdPattern = /^[a-zA-Z0-9._-]{1,128}$/
+const safeExePattern = /^[a-zA-Z0-9._-]+\.exe$/i
 const options = { windowsHide: true, shell: false }
 const computer = hostname()
   .replace(/[^a-zA-Z0-9._-]/g, '-')
   .slice(0, 63)
+
+export { redactSensitive }
 
 export function validateTunnelName(name) {
   const value = typeof name === 'string' ? name.trim() : ''
@@ -103,6 +107,16 @@ async function cli(args) {
   return stripVTControlCharacters(stdout).trim()
 }
 
+function isExactPort(value, expectedPort) {
+  if (typeof value === 'number') {
+    return Number.isInteger(value) && value === expectedPort
+  }
+  if (typeof value === 'string') {
+    return /^[1-9]\d{0,4}$/.test(value) && Number(value) === expectedPort
+  }
+  return false
+}
+
 export function connectTokenClaims(offer, host, token, expectedTunnel) {
   const [label, clusterFromHost] = host.split('.')
   const [id, cluster = clusterFromHost] = expectedTunnel
@@ -117,17 +131,35 @@ export function connectTokenClaims(offer, host, token, expectedTunnel) {
     throw new Error('Invalid tunnel')
   }
   const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+  if (!claims || typeof claims !== 'object' || Array.isArray(claims)) {
+    throw new Error('Invalid tunnel scope')
+  }
+  const nowMs = Date.now()
+  const expectedPort = Number(offer.port)
   const ports = claims.tunnelPorts
+  const maxValidExpSec = 8640000000 // ~year 2243, prevents Date overflow while staying positive/finite
   if (
     claims.tunnelId !== id ||
     claims.clusterId !== cluster ||
+    typeof claims.scp !== 'string' ||
     claims.scp !== 'connect' ||
+    (claims.scopes !== undefined &&
+      !(Array.isArray(claims.scopes) && claims.scopes.length === 1 && claims.scopes[0] === 'connect')) ||
     !Number.isSafeInteger(claims.exp) ||
-    claims.exp * 1000 <= Date.now() ||
-    (claims.portNumber !== undefined && Number(claims.portNumber) !== +offer.port) ||
+    claims.exp <= 0 ||
+    claims.exp > maxValidExpSec ||
+    claims.exp * 1000 <= nowMs ||
+    (claims.nbf !== undefined &&
+      (!Number.isSafeInteger(claims.nbf) ||
+        claims.nbf <= 0 ||
+        claims.nbf > claims.exp ||
+        claims.nbf * 1000 > nowMs + 300_000)) ||
+    (claims.iat !== undefined &&
+      (!Number.isSafeInteger(claims.iat) || claims.iat <= 0 || claims.iat > claims.exp)) ||
+    (claims.portNumber !== undefined && !isExactPort(claims.portNumber, expectedPort)) ||
     (ports !== undefined &&
-      ports !== +offer.port &&
-      !(Array.isArray(ports) && ports.length === 1 && ports[0] === +offer.port))
+      !isExactPort(ports, expectedPort) &&
+      !(Array.isArray(ports) && ports.length === 1 && isExactPort(ports[0], expectedPort)))
   ) {
     throw new Error('Invalid tunnel scope')
   }
@@ -178,26 +210,97 @@ export function extractToken(output) {
   throw new Error('Invalid tunnel token output')
 }
 
-function executable(name) {
-  if (process.platform !== 'win32') {
+function isSafeWinDir(dir) {
+  if (typeof dir !== 'string') {
+    return false
+  }
+  const clean = dir.trim().replace(/^"+|"+$/g, '').trim()
+  // Require explicit drive-rooted absolute Windows path; reject relative, ".", drive-relative "\dir", "..", and UNC paths.
+  if (!clean || !isAbsolute(clean) || !/^[a-zA-Z]:[\\/]/.test(clean)) {
+    return false
+  }
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(clean)) {
+    return false
+  }
+  return true
+}
+
+export function executable(
+  name,
+  { env = process.env, exists = existsSync, platform = process.platform } = {}
+) {
+  if (platform !== 'win32') {
     throw new Error('Windows only')
   }
-  for (const dir of (process.env.PATH || '').split(delimiter)) {
-    const file = join(dir.replace(/^"|"$/g, ''), name)
-    if (isAbsolute(file) && existsSync(file)) {
+  if (typeof name !== 'string' || !safeExePattern.test(name)) {
+    throw new Error('CLI unavailable')
+  }
+  const seen = new Set()
+  const dirs = []
+  const addDir = (raw) => {
+    if (!isSafeWinDir(raw)) {
+      return
+    }
+    const clean = raw.trim().replace(/^"+|"+$/g, '').trim()
+    const key = clean.toLowerCase()
+    if (!seen.has(key)) {
+      seen.add(key)
+      dirs.push(clean)
+    }
+  }
+  for (const dir of (env.PATH || env.Path || '').split(delimiter)) {
+    addDir(dir)
+  }
+  if (env.LOCALAPPDATA) {
+    addDir(join(env.LOCALAPPDATA, 'Microsoft', 'WinGet', 'Links'))
+    addDir(join(env.LOCALAPPDATA, 'Programs', 'orca', 'resources', 'bin'))
+    addDir(join(env.LOCALAPPDATA, 'Microsoft', 'DevTunnels'))
+  }
+  if (env.ProgramFiles) {
+    addDir(join(env.ProgramFiles, 'Microsoft Dev Tunnels'))
+  }
+  for (const dir of dirs) {
+    const file = join(dir, name)
+    if (exists(file)) {
       return file
     }
   }
   throw new Error('CLI unavailable')
 }
 
+async function runOrcaCli(args) {
+  const { stdout } = await promisify(execFile)(executable('orca.exe'), args, {
+    ...options,
+    timeout: 15000,
+    maxBuffer: 512 * 1024
+  })
+  return parseCliJson(stdout)
+}
+
 async function readLocal() {
-  const { stdout } = await promisify(execFile)(
-    executable('orca.exe'),
-    ['pair', '--mobile', '--address', '127.0.0.1', '--environment', 'local', '--json'],
-    { ...options, timeout: 15000, maxBuffer: 512 * 1024 }
-  )
-  return parseCliJson(stdout).result
+  return (
+    await runOrcaCli(['pair', '--mobile', '--address', '127.0.0.1', '--environment', 'local', '--json'])
+  ).result
+}
+
+async function forceKillPid(pid) {
+  if (process.platform !== 'win32' || !Number.isInteger(pid) || pid <= 0) {
+    return
+  }
+  const sysRoot = isSafeWinDir(process.env.SystemRoot) ? process.env.SystemRoot.trim() : 'C:\\Windows'
+  const taskkill = join(sysRoot, 'System32', 'taskkill.exe')
+  if (!existsSync(taskkill)) {
+    return
+  }
+  try {
+    await promisify(execFile)(taskkill, ['/PID', String(pid), '/T', '/F'], {
+      ...options,
+      timeout: 3000,
+      maxBuffer: 8192
+    })
+  } catch {
+    // Process may have already exited.
+  }
 }
 
 export function localOffer(result) {
@@ -372,11 +475,200 @@ function isTunnelNotFound(error) {
   return /\b(?:tunnel not found|not found|404)\b/i.test(text)
 }
 
-function hasAnonymousAccess(info) {
-  const entries = Array.isArray(info?.accessControl) ? info.accessControl : []
-  return entries.some(
-    (entry) => String(entry?.type ?? '').toLowerCase() === 'anonymous' && entry?.isDeny !== true
-  )
+export function parseSignedInAccount(output) {
+  const text = stripVTControlCharacters(String(output ?? '')).trim()
+  if (!text) {
+    return null
+  }
+  const reason = diagnostic(text)
+  if (reason) {
+    return { error: reason }
+  }
+  if (/\b(?:not logged in|not signed in|logged out|signed out|no user|anonymous)\b/i.test(text)) {
+    return { error: signIn }
+  }
+  const match =
+    /(?:^|[\r\n])\s*(?:logged|signed)\s+in\s+as\s+([^\s.,;][^ \t\r\n]*?)(?:\s+using\s+([^.\r\n]+?))?\.?\s*(?:$|[\r\n])/im.exec(
+      text
+    )
+  if (match) {
+    const rawAccount = match[1].trim().replace(/\.+$/, '')
+    const account =
+      rawAccount && rawAccount.length <= 128 && redactSensitive(rawAccount) === rawAccount
+        ? rawAccount
+        : null
+    const rawProvider = match[2]?.trim() || null
+    const provider =
+      rawProvider && rawProvider.length <= 64 && redactSensitive(rawProvider) === rawProvider
+        ? rawProvider
+        : null
+    if (account) {
+      return { signedIn: true, account, provider }
+    }
+  }
+  try {
+    const parsed = parseCliJson(text)
+    if (
+      typeof parsed?.status === 'string' &&
+      /^logged\s+in$/i.test(parsed.status.trim()) &&
+      typeof parsed?.username === 'string' &&
+      parsed.username.trim()
+    ) {
+      const rawAccount = parsed.username.trim()
+      const account =
+        rawAccount.length <= 128 && redactSensitive(rawAccount) === rawAccount ? rawAccount : null
+      const rawProvider = typeof parsed.provider === 'string' ? parsed.provider.trim() : null
+      const provider =
+        rawProvider && rawProvider.length <= 64 && redactSensitive(rawProvider) === rawProvider
+          ? rawProvider
+          : null
+      if (account) {
+        return { signedIn: true, account, provider }
+      }
+    }
+  } catch {
+    // Non-JSON text output is expected from `devtunnel user show`.
+  }
+  if (/^(?:logged|signed)\s+in\.?$/i.test(text)) {
+    return { signedIn: true, account: null, provider: null }
+  }
+  return null
+}
+
+function extractTunnelInfo(raw) {
+  const parsed = parseCliJson(raw)
+  const info =
+    parsed?.tunnel && typeof parsed.tunnel === 'object' && !Array.isArray(parsed.tunnel)
+      ? parsed.tunnel
+      : parsed
+  if (
+    !info ||
+    typeof info !== 'object' ||
+    Array.isArray(info) ||
+    typeof info.tunnelId !== 'string' ||
+    !info.tunnelId.trim()
+  ) {
+    throw new Error('Invalid tunnel info')
+  }
+  return info
+}
+
+function checkAclEntries(entries, scopeLabel) {
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return `${scopeLabel}的访问控制规则格式异常，为安全起见拒绝使用。请更换私有通道名称或点击「重置通道」。`
+    }
+    const type = typeof entry.type === 'string' ? entry.type.trim().toLowerCase() : ''
+    if (!type) {
+      return `${scopeLabel}存在未知访问控制规则，为安全起见拒绝使用。请更换私有通道名称或点击「重置通道」。`
+    }
+    if (entry.isDeny === true) {
+      continue
+    }
+    if (type === 'anonymous') {
+      return `${scopeLabel}已开启匿名访问，为安全起见拒绝使用。请更换私有通道名称或点击「重置通道」。`
+    }
+    if (
+      type === 'org' ||
+      type === 'organization' ||
+      type === 'organizations' ||
+      type === 'tenant' ||
+      type === 'tenants'
+    ) {
+      return `${scopeLabel}已对组织或租户共享访问，为安全起见拒绝使用。请更换私有通道名称或点击「重置通道」。`
+    }
+    return `${scopeLabel}存在非仅本人的额外访问授权，为安全起见拒绝使用。请更换私有通道名称或点击「重置通道」。`
+  }
+  return null
+}
+
+export function verifyStrictPrivateAcl(info) {
+  if (!info || typeof info !== 'object' || Array.isArray(info)) {
+    return '无法读取通道访问控制信息，为安全起见拒绝使用。'
+  }
+  if (!Array.isArray(info.accessControl)) {
+    return '无法确认通道访问控制列表，为安全起见拒绝使用。请更新 Dev Tunnels 工具或点击「重置通道」。'
+  }
+  const tunnelError = checkAclEntries(info.accessControl, '该通道')
+  if (tunnelError) {
+    return tunnelError
+  }
+  if (info.ports !== undefined) {
+    if (!Array.isArray(info.ports)) {
+      return '无法确认通道端口配置，为安全起见拒绝使用。请更新 Dev Tunnels 工具或点击「重置通道」。'
+    }
+    for (const entry of info.ports) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+        return '通道端口配置格式异常，为安全起见拒绝使用。请点击「重置通道」。'
+      }
+      if (entry.accessControl === undefined || entry.accessControl === null) {
+        continue
+      }
+      if (!Array.isArray(entry.accessControl)) {
+        return '无法确认通道端口访问控制列表，为安全起见拒绝使用。请更新 Dev Tunnels 工具或点击「重置通道」。'
+      }
+      const num = Number(entry.portNumber)
+      const label = Number.isInteger(num) && num >= 1 && num <= 65535 ? `端口 ${num}` : '通道端口'
+      const portError = checkAclEntries(entry.accessControl, label)
+      if (portError) {
+        return portError
+      }
+    }
+  }
+  return null
+}
+
+export function verifySinglePort(info, expectedPort, { allowEmpty = false } = {}) {
+  if (!info || typeof info !== 'object' || Array.isArray(info) || !Array.isArray(info.ports)) {
+    return {
+      error: '无法确认该通道的端口配置，为安全起见拒绝启动。请更新 Dev Tunnels 工具或点击「重置通道」。'
+    }
+  }
+  const targetPort = Number(expectedPort)
+  if (!Number.isInteger(targetPort) || targetPort < 1 || targetPort > 65535) {
+    return { error: '本机端口无效，拒绝启动。' }
+  }
+  const extraPorts = []
+  const matching = []
+  for (const entry of info.ports) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      return { error: '通道端口配置格式异常，为安全起见拒绝启动。请点击「重置通道」。' }
+    }
+    const num = Number(entry.portNumber)
+    if (!Number.isInteger(num) || num < 1 || num > 65535) {
+      return { error: '通道包含无效端口号，为安全起见拒绝启动。请点击「重置通道」。' }
+    }
+    if (num === targetPort) {
+      matching.push(entry)
+    } else {
+      extraPorts.push(num)
+    }
+  }
+  if (extraPorts.length > 0) {
+    const sorted = [...new Set(extraPorts)].sort((a, b) => a - b)
+    return {
+      error: `该固定通道包含其他转发端口（${sorted.join('、')}），为安全起见拒绝启动。请更换通道名称或点击「重置通道」。`
+    }
+  }
+  if (matching.length === 0) {
+    if (allowEmpty) {
+      return { ok: true, needsPortCreate: true }
+    }
+    return {
+      error: '无法确认本机端口已安全配置到该通道，为安全起见拒绝启动。请重试或点击「重置通道」。'
+    }
+  }
+  if (matching.length > 1) {
+    return { error: '该通道存在重复端口配置，为安全起见拒绝启动。请点击「重置通道」。' }
+  }
+  const proto =
+    typeof matching[0].protocol === 'string' ? matching[0].protocol.trim().toLowerCase() : ''
+  if (proto !== 'http') {
+    return {
+      error: `该通道端口 ${targetPort} 的协议不符合安全要求（须为 http），为安全起见拒绝启动。请更换通道名称或点击「重置通道」。`
+    }
+  }
+  return { ok: true, needsPortCreate: false }
 }
 
 export function controller(
@@ -390,13 +682,17 @@ export function controller(
         stdio: ['ignore', 'pipe', 'pipe']
       }
     ),
-  run = cli
+  run = cli,
+  orcaCli = runOrcaCli,
+  killPid = forceKillPid
 ) {
   let state = '未开启'
   let running
   let epoch = 0
   let failure
   let busy = false
+  let signedInAccount = null
+  let signedInProvider = null
   const suggestedTunnelName = defaultTunnelName(computer)
   const runningState = (session) => (session?.named ? '运行中' : '运行中（临时连接）')
   const status = () => {
@@ -427,7 +723,10 @@ export function controller(
       namedTunnel: running?.named ?? null,
       tunnelUrl: host ? `https://${host}` : null,
       tunnelId,
-      tokenExpiresAt: host ? (running.tokenExpiresAt ?? null) : null
+      tokenExpiresAt: host ? (running.tokenExpiresAt ?? null) : null,
+      signedInAccount,
+      signedInProvider,
+      securityVerified: !!(host && running?.verified)
     }
   }
   function fail(message) {
@@ -463,16 +762,25 @@ export function controller(
     session.host = null
     session.tunnelId = null
     session.tokenExpiresAt = null
+    session.verified = false
     session.stopping = true
     if (session.child) {
       state = '正在停止…'
       try {
         if (!session.child.kill() && running === session) {
-          throw new Error('Stop failed')
+          if (Number.isInteger(session.child.pid) && session.child.pid > 0) {
+            void killPid(session.child.pid)
+          } else {
+            throw new Error('Stop failed')
+          }
         }
       } catch {
-        session.stopping = false
-        failure = `${failure ?? ''}停止失败，请检查任务管理器。`
+        if (Number.isInteger(session.child.pid) && session.child.pid > 0) {
+          void killPid(session.child.pid)
+        } else {
+          session.stopping = false
+          failure = `${failure ?? ''}停止失败，请检查任务管理器。`
+        }
       }
     } else {
       running = undefined
@@ -491,12 +799,22 @@ export function controller(
     await Promise.race([
       prev.closedPromise,
       new Promise((resolve) => {
-        timer = setTimeout(resolve, 5000)
+        timer = setTimeout(resolve, 2500)
       })
     ])
     clearTimeout(timer)
+    if (running === prev && Number.isInteger(prev.child?.pid) && prev.child.pid > 0) {
+      await killPid(prev.child.pid)
+      await Promise.race([
+        prev.closedPromise,
+        new Promise((resolve) => {
+          timer = setTimeout(resolve, 2500)
+        })
+      ])
+      clearTimeout(timer)
+    }
   }
-  async function startHost(tunnelName = null, initialTunnelId = null) {
+  async function startHost(tunnelName = null, initialTunnelId = null, { verified = false } = {}) {
     if (running) {
       return status()
     }
@@ -505,7 +823,8 @@ export function controller(
       phase: '建立连接时',
       named: tunnelName,
       tunnelId: initialTunnelId,
-      tokenExpiresAt: null
+      tokenExpiresAt: null,
+      verified
     }
     session.started = new Promise((resolve) => {
       session.ready = resolve
@@ -747,16 +1066,68 @@ export function controller(
       }
     }
     try {
-      const account = await run(['user', 'show'])
-      const reason = diagnostic(account)
-      if (reason || !account.trim()) {
-        return reason ?? '未读取到当前电脑的微软登录状态，请稍后重试或重新登录。'
+      const output = await run(['user', 'show'])
+      const parsed = parseSignedInAccount(output)
+      if (!parsed || parsed.error) {
+        signedInAccount = null
+        signedInProvider = null
+        return parsed?.error ?? '未读取到当前电脑的微软登录状态，请稍后重试或重新登录。'
       }
+      signedInAccount = parsed.account
+      signedInProvider = parsed.provider
     } catch (error) {
-      return (
-        diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-        '无法确认当前电脑的微软登录状态，原因未知，请稍后重试。'
-      )
+      const reason = diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`)
+      if (reason?.includes(signIn)) {
+        signedInAccount = null
+        signedInProvider = null
+      }
+      return reason ?? '无法确认当前电脑的微软登录状态，原因未知，请稍后重试。'
+    }
+    return null
+  }
+  async function inspectAndVerifyTunnel(targetOrName, port, { allowEmpty = false } = {}) {
+    let showRaw
+    try {
+      showRaw = await run(['show', targetOrName, '--json'])
+    } catch (error) {
+      if (isTunnelNotFound(error)) {
+        return { notFound: true }
+      }
+      return {
+        error:
+          diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+          '无法查询通道信息，原因未知，请检查 Dev Tunnels 版本与登录状态。'
+      }
+    }
+    let info
+    try {
+      info = extractTunnelInfo(showRaw)
+    } catch {
+      return { error: '无法读取通道安全信息，为安全起见拒绝使用。请尝试更新 Dev Tunnels 工具。' }
+    }
+    const aclError = verifyStrictPrivateAcl(info)
+    if (aclError) {
+      return { error: aclError }
+    }
+    const portCheck = verifySinglePort(info, port, { allowEmpty })
+    if (portCheck.error) {
+      return { error: portCheck.error }
+    }
+    return { info, needsPortCreate: !!portCheck.needsPortCreate }
+  }
+  function resolveKnownTunnelId(info) {
+    if (typeof info?.tunnelId !== 'string') {
+      return null
+    }
+    const id = info.tunnelId.trim()
+    if (!id) {
+      return null
+    }
+    if (id.includes('.')) {
+      return id
+    }
+    if (typeof info?.clusterId === 'string' && info.clusterId.trim()) {
+      return `${id}.${info.clusterId.trim()}`
     }
     return null
   }
@@ -857,6 +1228,15 @@ export function controller(
       const [label, cluster] = host.split('.')
       const fallbackTarget = `${label.slice(0, -session.port.length - 1)}.${cluster}`
       const target = session.tunnelId ?? fallbackTarget
+      const verified = await inspectAndVerifyTunnel(target, session.port, { allowEmpty: false })
+      if (!session.host || running !== session) {
+        return { error: state }
+      }
+      if (verified.error || verified.notFound) {
+        stopSession(false, false)
+        return { error: verified.error ?? '无法确认临时通道的安全配置，已停止连接。' }
+      }
+      session.verified = true
       return await mintConnectQr(session, target)
     } catch {
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
@@ -884,6 +1264,7 @@ export function controller(
       await stopAndWait()
     }
     const before = epoch
+    let freshlyVerified = false
     try {
       if (!running) {
         const authError = await ensureCliSignedIn()
@@ -898,32 +1279,11 @@ export function controller(
         if (epoch !== before || failure) {
           return { error: '已取消' }
         }
-        let tunnelInfo = null
-        let found = false
-        let showRaw
-        try {
-          showRaw = await run(['show', name, '--json'])
-          found = true
-        } catch (error) {
-          if (!isTunnelNotFound(error)) {
-            return {
-              error:
-                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '无法查询固定通道信息，原因未知，请检查 Dev Tunnels 版本与登录状态。'
-            }
-          }
+        let verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: true })
+        if (verified.error) {
+          return { error: verified.error }
         }
-        if (found) {
-          try {
-            const parsed = parseCliJson(showRaw)
-            tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
-          } catch {
-            return { error: '无法读取固定通道信息，请尝试更新 Dev Tunnels 工具。' }
-          }
-          if (hasAnonymousAccess(tunnelInfo)) {
-            return { error: '该固定通道已开启匿名访问，为安全起见拒绝使用，请更换私有通道名称。' }
-          }
-        } else {
+        if (verified.notFound) {
           let createRaw
           try {
             createRaw = await run(['create', name, '--expiration', '30d', '--json'])
@@ -935,18 +1295,16 @@ export function controller(
             }
           }
           try {
-            const parsed = parseCliJson(createRaw)
-            tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
+            extractTunnelInfo(createRaw)
           } catch {
             return { error: '无法读取新建通道的结果，请尝试更新 Dev Tunnels 工具。' }
           }
+          if (epoch !== before || failure) {
+            return { error: '已取消' }
+          }
         }
-        if (epoch !== before || failure) {
-          return { error: '已取消' }
-        }
-        const ports = Array.isArray(tunnelInfo?.ports) ? tunnelInfo.ports : []
-        const portExists = ports.some((entry) => Number(entry?.portNumber) === Number(port))
-        if (!portExists) {
+        const needsPostSetupVerify = !!(verified.notFound || verified.needsPortCreate)
+        if (needsPostSetupVerify) {
           try {
             await run(['port', 'create', name, '-p', port, '--protocol', 'http', '--json'])
           } catch (error) {
@@ -956,15 +1314,23 @@ export function controller(
                 '为固定通道配置本地端口失败，原因未知，请检查 Dev Tunnels 版本与权限。'
             }
           }
+          if (epoch !== before || failure) {
+            return { error: '已取消' }
+          }
+          verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: false })
+          if (verified.error || verified.notFound) {
+            return {
+              error:
+                verified.error ??
+                '通道初始化后安全核验未通过，为安全起见拒绝启动。请重试或点击「重置通道」。'
+            }
+          }
         }
         if (epoch !== before || failure) {
           return { error: '已取消' }
         }
-        const knownTunnelId =
-          typeof tunnelInfo?.tunnelId === 'string' && tunnelInfo.tunnelId.includes('.')
-            ? tunnelInfo.tunnelId.trim()
-            : null
-        await startHost(name, knownTunnelId)
+        freshlyVerified = true
+        await startHost(name, resolveKnownTunnelId(verified.info), { verified: true })
       }
       const session = running
       if (!session || session.stopping) {
@@ -986,6 +1352,19 @@ export function controller(
       }
       if (!session.host || running !== session) {
         return { error: state }
+      }
+      if (!freshlyVerified) {
+        const recheck = await inspectAndVerifyTunnel(name, session.port, { allowEmpty: false })
+        if (!session.host || running !== session) {
+          return { error: state }
+        }
+        if (recheck.error || recheck.notFound) {
+          stopSession(false, false)
+          return {
+            error: recheck.error ?? '固定通道安全状态已变化，已停止连接，请重置通道后重试。'
+          }
+        }
+        session.verified = true
       }
       const host = session.host
       const cluster = host.split('.')[1]
@@ -1010,6 +1389,99 @@ export function controller(
       }
     } catch {
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
+    }
+  }
+  async function resetNamed(input) {
+    let name
+    try {
+      name = validateTunnelName(typeof input === 'string' ? input : input?.name)
+    } catch {
+      return {
+        error: '通道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。',
+        transient: true
+      }
+    }
+    const before = epoch
+    await stopAndWait()
+    if (epoch !== before || failure) {
+      return { error: '已取消' }
+    }
+    const authError = await ensureCliSignedIn()
+    if (authError) {
+      return { error: authError }
+    }
+    if (epoch !== before || failure) {
+      return { error: '已取消' }
+    }
+    state = '正在重置通道…'
+    let alreadyAbsent = false
+    try {
+      await run(['delete', name, '--force'])
+    } catch (error) {
+      if (isTunnelNotFound(error)) {
+        alreadyAbsent = true
+      } else {
+        return {
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '重置通道失败，原因未知，请检查 Dev Tunnels 版本与登录状态。'
+        }
+      }
+    }
+    state = '未开启'
+    return { ok: true, tunnelName: name, alreadyAbsent }
+  }
+  async function devices() {
+    try {
+      const parsed = await orcaCli(['pair', 'devices', '--environment', 'local', '--json'])
+      if (parsed?.ok === false || !Array.isArray(parsed?.result?.devices)) {
+        return { error: '无法读取已配对设备列表，请稍后重试。' }
+      }
+      const list = parsed.result.devices
+        .filter(
+          (entry) =>
+            entry &&
+            typeof entry === 'object' &&
+            typeof entry.deviceId === 'string' &&
+            deviceIdPattern.test(entry.deviceId.trim()) &&
+            !entry.deviceId.trim().startsWith('-')
+        )
+        .map((entry) => ({
+          deviceId: entry.deviceId.trim(),
+          name:
+            typeof entry.name === 'string' && entry.name.trim()
+              ? redactSensitive(entry.name.trim()).slice(0, 80)
+              : '未命名设备',
+          scope: entry.scope === 'mobile' || entry.scope === 'runtime' ? entry.scope : 'other',
+          pairedAt: Number.isFinite(entry.pairedAt) ? entry.pairedAt : null,
+          lastSeenAt: Number.isFinite(entry.lastSeenAt) ? entry.lastSeenAt : null
+        }))
+      return { devices: list }
+    } catch {
+      return { error: '无法读取已配对设备列表，请确认本机 Orca CLI 可用后重试。' }
+    }
+  }
+  async function revokeDevice(input) {
+    const rawId = typeof input === 'string' ? input : input?.deviceId
+    const deviceId = typeof rawId === 'string' ? rawId.trim() : ''
+    if (!deviceId || !deviceIdPattern.test(deviceId) || deviceId.startsWith('-')) {
+      return { error: '设备 ID 无效，无法吊销。' }
+    }
+    try {
+      const parsed = await orcaCli([
+        'pair',
+        'revoke',
+        deviceId,
+        '--environment',
+        'local',
+        '--json'
+      ])
+      if (parsed?.ok === false) {
+        return { error: '吊销设备失败，请刷新设备列表后重试。' }
+      }
+      return { ok: true, deviceId }
+    } catch {
+      return { error: '吊销设备失败，请刷新设备列表后重试。' }
     }
   }
   async function login() {
@@ -1052,12 +1524,41 @@ export function controller(
         const opts = parseNamedInput(input, true)
         return namedFlow(opts.name, { showQr: opts.showQr, stopAndSwitch: opts.stopAndSwitch })
       }, true),
+    resetNamed: (input) => exclusive(() => resetNamed(input), false),
+    devices,
+    revokeDevice,
     login: () => exclusive(login)
   }
 }
 
 const tunnel = controller()
+let processHooksRegistered = false
+function registerProcessCleanup() {
+  if (processHooksRegistered) {
+    return
+  }
+  processHooksRegistered = true
+  const cleanup = () => {
+    try {
+      tunnel.stop()
+    } catch {
+      // Best-effort cleanup on worker teardown.
+    }
+  }
+  process.once('exit', cleanup)
+  process.once('beforeExit', cleanup)
+  process.once('SIGTERM', () => {
+    cleanup()
+    process.exit(0)
+  })
+  process.once('SIGINT', () => {
+    cleanup()
+    process.exit(0)
+  })
+}
+
 export default function activate(orca) {
+  registerProcessCleanup()
   for (const [name, handler] of Object.entries(tunnel)) {
     orca.panels.handle(name, handler)
   }
