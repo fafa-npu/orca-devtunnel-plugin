@@ -14,7 +14,7 @@
         --secondary: var(--orca-secondary, #f4f4f5);
         --secondary-fg: var(--orca-secondary-foreground, #171717);
         --muted: var(--orca-muted, #f4f4f5);
-        --muted-fg: var(--orca-muted-foreground, #6b7280);
+        --muted-fg: var(--orca-muted-foreground, #52525b);
         --accent: var(--orca-accent, #e9e9ed);
         --destructive: var(--orca-destructive, #dc2626);
         --border: var(--orca-border, #e5e7eb);
@@ -107,17 +107,16 @@
         text-overflow: ellipsis;
       }
 
-      .status-pill {
+      .status-indicator {
         display: inline-flex;
         align-items: center;
         gap: 6px;
         flex-shrink: 0;
-        padding: 3px 10px;
-        border-radius: 999px;
-        background: var(--muted);
+        padding-top: 2px;
         font-size: 13px;
         line-height: 1.35;
-        color: var(--fg);
+        color: var(--muted-fg);
+        white-space: nowrap;
       }
 
       .status-dot {
@@ -224,6 +223,7 @@
         font-size: 13px;
         font-weight: 500;
         line-height: 1;
+        white-space: nowrap;
         cursor: pointer;
         transition:
           background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -271,12 +271,11 @@
       .btn-ghost {
         background: transparent;
         color: var(--muted-fg);
-        border-color: var(--border);
+        border-color: transparent;
       }
 
       .btn-ghost:hover:not(:disabled) {
         color: var(--destructive);
-        border-color: color-mix(in srgb, var(--destructive) 40%, var(--border));
         background: color-mix(in srgb, var(--destructive) 8%, transparent);
       }
 
@@ -319,7 +318,7 @@
 
       .readout-row {
         display: flex;
-        align-items: center;
+        align-items: baseline;
         justify-content: space-between;
         gap: 10px;
         min-width: 0;
@@ -339,6 +338,7 @@
         justify-content: flex-end;
         font-size: 13px;
         color: var(--fg);
+        text-align: right;
       }
 
       .mono {
@@ -368,6 +368,7 @@
         font-family: inherit;
         font-size: 12px;
         line-height: 1.4;
+        white-space: nowrap;
         flex-shrink: 0;
         cursor: pointer;
         transition:
@@ -379,31 +380,39 @@
         background: var(--accent);
       }
 
-      /* QR Presentation Card */
+      .expiry-warn {
+        color: var(--status-warn);
+        font-weight: 500;
+      }
+
+      /* QR Presentation (borderless container, single crisp white frame) */
       .qr-card {
         display: flex;
         flex-direction: column;
-        gap: 14px;
-        padding: 18px 16px;
-        border-radius: 12px;
-        border: 1px solid var(--border);
-        background: var(--card);
+        gap: 12px;
       }
 
       .qr-frame {
+        appearance: none;
         align-self: center;
         max-width: 100%;
-        padding: 12px;
+        padding: 10px;
         border-radius: 10px;
         background: #ffffff;
         border: 1px solid rgb(0 0 0 / 0.08);
+        box-shadow: 0 1px 3px rgb(0 0 0 / 0.08);
+        cursor: zoom-in;
+      }
+
+      .qr-frame:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 2px;
       }
 
       canvas {
         display: block;
         max-width: 100%;
         height: auto;
-        image-rendering: pixelated;
       }
 
       .countdown-block {
@@ -423,7 +432,8 @@
       .countdown-fill {
         height: 100%;
         width: 100%;
-        background: var(--primary);
+        background: var(--muted-fg);
+        opacity: 0.45;
         transition: width 1s linear;
       }
 
@@ -436,8 +446,16 @@
         color: var(--muted-fg);
       }
 
+      .countdown-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+        flex-shrink: 0;
+      }
+
       .countdown-row .text-btn {
         font-size: 12px;
+        white-space: nowrap;
       }
 
       .qr-validity {
@@ -458,6 +476,39 @@
         color: var(--muted-fg);
       }
 
+      /* Lightbox Zoom Modal */
+      .qr-modal {
+        position: fixed;
+        inset: 0;
+        z-index: 100;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgb(0 0 0 / 0.72);
+      }
+
+      .qr-modal-dialog {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 14px;
+        max-width: 100%;
+      }
+
+      .qr-modal-frame {
+        padding: 12px;
+        border-radius: 12px;
+        background: #ffffff;
+        box-shadow: 0 12px 32px rgb(0 0 0 / 0.35);
+      }
+
+      .qr-modal-close {
+        background: var(--card);
+        color: var(--fg);
+        border-color: var(--border);
+      }
+
       /* Disclosures */
       .disclosures {
         display: flex;
@@ -467,7 +518,7 @@
 
       .disclosure {
         border-top: 1px solid var(--border);
-        padding-top: 12px;
+        padding-top: 10px;
       }
 
       .disclosure summary {
@@ -475,6 +526,7 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
+        padding: 4px 0;
         font-size: 13px;
         font-weight: 500;
         color: var(--muted-fg);
@@ -487,8 +539,20 @@
         display: none;
       }
 
-      .disclosure summary:hover {
+      .disclosure summary:hover,
+      .disclosure[open] > summary {
         color: var(--fg);
+      }
+
+      .url-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 8px 10px;
+        border-radius: 8px;
+        background: var(--muted);
+        min-width: 0;
       }
 
       .disclosure summary::after {
@@ -608,59 +672,52 @@
           <h1 class="title">手机远程连接</h1>
           <div id="computer" class="computer"></div>
         </div>
-        <div id="statusPill" class="status-pill" role="status" aria-live="polite">
+        <div id="statusIndicator" class="status-indicator" role="status" aria-live="polite">
           <span id="statusDot" class="status-dot" data-kind="stopped"></span>
           <span id="statusLabel">未开启</span>
         </div>
       </header>
 
       <p class="intro">
-        用电脑的固定私有通道连接手机。手机无需登录微软账号，扫码或粘贴连接码即可直连（口令 24 小时有效）。
+        通过电脑的固定私有通道连接手机 Orca。手机无需登录微软账号，扫码或粘贴连接码即可直连（每次连接码 24 小时有效）。
       </p>
 
       <div id="alertBanner" class="banner" role="alert" hidden>
         <div id="alertText"></div>
         <button id="loginBtn" type="button" class="btn btn-primary btn-full" hidden>
-          登录微软账号
+          在电脑上登录微软账号
         </button>
       </div>
 
       <div id="switchBanner" class="banner" data-tone="warn" hidden>
         <div class="banner-row">
-          <span id="switchText">当前正在运行临时通道，需停止后才能切换为固定通道。</span>
+          <span id="switchText">当前正在运行临时通道，可随时切换回固定通道。</span>
           <button id="switchModeBtn" type="button" class="btn btn-secondary btn-sm">
             停止并切换
           </button>
         </div>
       </div>
 
-      <section class="workspace" aria-label="固定私有通道">
+      <section class="workspace" aria-label="手机远程连接">
         <div id="stoppedActions" class="actions-stack">
           <button id="startWithQrBtn" type="button" class="btn btn-primary btn-full" disabled>
             开启并生成连接码
           </button>
           <button id="startQuietBtn" type="button" class="text-btn text-btn-center" disabled>
-            仅开启通道（口令未过期时）
+            直接开启（手机已有未过期连接码）
           </button>
         </div>
 
         <div id="runningSection" class="actions-stack" hidden>
-          <div id="namedReadout" class="readout">
+          <div class="readout">
             <div class="readout-row">
-              <span class="readout-label">固定通道</span>
+              <span id="channelRowLabel" class="readout-label">固定通道</span>
               <div class="readout-value">
-                <code id="activeNamedTunnel" class="mono truncate"></code>
+                <code id="activeChannelValue" class="mono truncate"></code>
               </div>
             </div>
             <div class="readout-row">
-              <span class="readout-label">地址</span>
-              <div class="readout-value">
-                <code id="activeTunnelUrl" class="mono truncate"></code>
-                <button id="copyUrlBtn" type="button" class="inline-btn">复制</button>
-              </div>
-            </div>
-            <div class="readout-row">
-              <span class="readout-label">口令有效期</span>
+              <span class="readout-label">连接码</span>
               <div class="readout-value">
                 <span id="activeTokenExpiry" class="tabular"></span>
               </div>
@@ -677,35 +734,48 @@
       </section>
 
       <section id="qrCard" class="qr-card" aria-label="连接二维码" hidden>
-        <div id="qrFrame" class="qr-frame">
+        <button
+          id="qrFrame"
+          type="button"
+          class="qr-frame"
+          title="点击放大二维码"
+          aria-label="放大二维码"
+        >
           <canvas id="qr"></canvas>
-        </div>
+        </button>
         <div class="countdown-block">
           <div class="countdown-track" aria-hidden="true">
             <div id="countdownFill" class="countdown-fill"></div>
           </div>
           <div class="countdown-row">
-            <span id="countdownText" class="tabular">60 秒后自动隐藏</span>
-            <button id="hideQrBtn" type="button" class="text-btn">立即隐藏</button>
+            <span id="countdownText" class="tabular">120 秒后自动隐藏</span>
+            <div class="countdown-actions">
+              <button id="zoomQrBtn" type="button" class="text-btn">放大二维码</button>
+              <button id="hideQrBtn" type="button" class="text-btn">立即隐藏</button>
+            </div>
           </div>
         </div>
         <button id="copyCodeBtn" type="button" class="btn btn-secondary btn-full" hidden>
           复制连接码
         </button>
         <p id="qrValidity" class="qr-validity tabular"></p>
-        <ol class="qr-steps">
-          <li>首次配对：在手机 Orca 点「添加电脑」扫码或粘贴连接码。</li>
-          <li>口令过期续连：在原电脑页点「刷新口令」扫码或粘贴，原聊天记录全部保留。</li>
+        <ol id="qrSteps" class="qr-steps">
+          <li id="qrStep1">
+            首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。
+          </li>
+          <li id="qrStep2">
+            24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。
+          </li>
         </ol>
       </section>
 
       <div class="disclosures">
-        <details id="customNameDetails" class="disclosure">
-          <summary>自定义固定通道名称</summary>
+        <details id="settingsDetails" class="disclosure">
+          <summary>通道设置与更多信息</summary>
           <div class="disclosure-body">
             <div class="field">
               <label class="field-label" for="tunnelName">
-                3 至 50 位小写字母、数字和连字符
+                固定通道名称（3 至 50 位小写字母、数字和连字符）
               </label>
               <input
                 id="tunnelName"
@@ -722,12 +792,17 @@
               <span id="nameHint"></span>
               <button id="nameSuggestBtn" type="button" class="suggest-btn" hidden></button>
             </div>
-          </div>
-        </details>
 
-        <details id="advancedDetails" class="disclosure">
-          <summary>高级与临时连接</summary>
-          <div class="disclosure-body">
+            <div id="tunnelUrlSection" class="field" hidden>
+              <span class="field-label">当前通道地址（仅供排查，手机连接请使用「复制连接码」）</span>
+              <div class="url-row">
+                <code id="activeTunnelUrl" class="mono truncate"></code>
+                <button id="copyUrlBtn" type="button" class="inline-btn">复制地址</button>
+              </div>
+            </div>
+
+            <div class="divider"></div>
+
             <div class="advanced-group">
               <p class="helper-text">
                 如需排查或临时测试，可创建不绑定固定名称的一次性私有通道。
@@ -740,52 +815,9 @@
               >
                 创建一次性临时通道
               </button>
-              <div id="ephemeralRunningRow" class="actions-row" hidden>
-                <button
-                  id="refreshEphemeralBtn"
-                  type="button"
-                  class="btn btn-secondary"
-                  disabled
-                >
-                  刷新临时连接码
-                </button>
-                <button id="stopEphemeralBtn" type="button" class="btn btn-ghost" disabled>
-                  停止
-                </button>
-              </div>
               <p id="ephemeralConflictHint" class="helper-text" hidden>
-                请先停止当前固定通道后再创建临时通道。
+                请先停止当前通道后再创建临时通道。
               </p>
-            </div>
-
-            <div class="divider"></div>
-
-            <div class="advanced-group">
-              <p class="helper-text">
-                旧版配对与自有 Entra 公共客户端兼容模式（回调 orca-devtunnel://auth，需 Dev Tunnels 委托权限与 offline_access，勿填密钥）。
-              </p>
-              <button id="startLegacyBtn" type="button" class="btn btn-secondary btn-full" disabled>
-                启动私有隧道
-              </button>
-              <button id="manualCodeBtn" type="button" class="btn btn-secondary btn-full" disabled>
-                生成普通配对码
-              </button>
-              <div class="field">
-                <label class="field-label" for="client">应用程序 (Client) ID</label>
-                <input id="client" class="input" autocomplete="off" maxlength="36" />
-              </div>
-              <div class="field">
-                <label class="field-label" for="tenant">目录 (Tenant) ID</label>
-                <input id="tenant" class="input" autocomplete="off" maxlength="36" />
-              </div>
-              <button
-                id="configuredCodeBtn"
-                type="button"
-                class="btn btn-secondary btn-full"
-                disabled
-              >
-                生成配置配对码
-              </button>
             </div>
 
             <div class="divider"></div>
@@ -798,10 +830,30 @@
       </div>
     </main>
 
+    <div
+      id="qrModal"
+      class="qr-modal"
+      role="dialog"
+      aria-modal="true"
+      aria-label="放大后的连接二维码"
+      hidden
+    >
+      <div class="qr-modal-dialog">
+        <div class="qr-modal-frame">
+          <canvas id="qrZoom"></canvas>
+        </div>
+        <button id="closeModalBtn" type="button" class="btn btn-sm qr-modal-close">关闭</button>
+      </div>
+    </div>
+
     <script>
       const el = (id) => document.getElementById(id)
       const storageKey = 'ms-dev-tunnel:namedTunnel'
+      const pairedBeforeKey = 'ms-dev-tunnel:hasPairedBefore'
+      const lastMintedKey = 'ms-dev-tunnel:lastMinted'
       const tunnelNameRe = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/
+      const QR_QUIET_MODULES = 4
+      const QR_TTL_MS = 120000
 
       let busy = false
       let generation = 0
@@ -812,11 +864,12 @@
       let tunnelNameInitialized = false
       let defaultName = ''
       let inlineError = ''
-      let lastAction = { name: 'connectNamed', input: { showQr: true } }
+      let lastAction = { name: 'connectNamed', input: { showQr: true }, qrKind: 'named' }
 
       let qrTimer = null
       let qrInterval = null
       let qrDeadline = 0
+      let currentQr = null
       let currentPairingCode = ''
       let currentQrKind = null
       let currentQrCompact = false
@@ -849,22 +902,92 @@
         return `${target.getMonth() + 1}月${target.getDate()}日 ${hm}`
       }
 
-      function formatReadoutExpiry(ts) {
-        if (!Number.isFinite(ts)) return '未签发，点下方获取'
-        const diffMs = ts - Date.now()
-        if (diffMs <= 0) return '已过期，点下方刷新'
-        const clock = formatClockTarget(ts)
-        const hours = Math.floor(diffMs / 3600000)
-        if (hours >= 1) return `至 ${clock}（剩余 ${hours} 小时）`
-        const mins = Math.max(1, Math.ceil(diffMs / 60000))
-        return `至 ${clock}（剩余 ${mins} 分钟）`
+      function formatRemainingCompact(diffMs) {
+        const totalMins = Math.max(1, Math.ceil(diffMs / 60000))
+        if (totalMins < 60) return `${totalMins} 分钟`
+        if (totalMins < 120) {
+          const remMins = totalMins - 60
+          return remMins > 0 ? `1 小时 ${remMins} 分` : '约 1 小时'
+        }
+        return `${Math.floor(diffMs / 3600000)} 小时`
       }
 
-      function formatQrValidity(ts) {
-        if (!Number.isFinite(ts)) {
-          return '含本机访问凭证，请勿截图分享'
+      function readHasPairedBefore() {
+        try {
+          return localStorage.getItem(pairedBeforeKey) === '1'
+        } catch {
+          return false
         }
-        return `本口令有效至 ${formatClockTarget(ts)}（24 小时）· 含访问凭证，请勿截图分享`
+      }
+
+      function readLastMinted() {
+        try {
+          const raw = localStorage.getItem(lastMintedKey)
+          if (!raw) return null
+          const parsed = JSON.parse(raw)
+          if (
+            parsed &&
+            typeof parsed.tunnelName === 'string' &&
+            Number.isFinite(parsed.tokenExpiresAt)
+          ) {
+            return parsed
+          }
+        } catch {}
+        return null
+      }
+
+      function recordLastMinted(tunnelName, tokenExpiresAt) {
+        try {
+          localStorage.setItem(pairedBeforeKey, '1')
+          if (tunnelName && Number.isFinite(tokenExpiresAt)) {
+            localStorage.setItem(
+              lastMintedKey,
+              JSON.stringify({ tunnelName, tokenExpiresAt })
+            )
+          }
+        } catch {}
+      }
+
+      function formatReadoutExpiry(ts, mode, activeTunnelName) {
+        if (Number.isFinite(ts)) {
+          const diffMs = ts - Date.now()
+          if (diffMs <= 0) {
+            return { text: '已过期，请刷新', expired: true }
+          }
+          const totalMins = Math.max(1, Math.ceil(diffMs / 60000))
+          if (totalMins < 60) {
+            return { text: `剩 ${totalMins} 分钟`, expired: false }
+          }
+          return {
+            text: `${formatClockTarget(ts)} · 剩 ${formatRemainingCompact(diffMs)}`,
+            expired: false
+          }
+        }
+        if (mode === 'named') {
+          const saved = readLastMinted()
+          if (
+            saved &&
+            saved.tunnelName === activeTunnelName &&
+            saved.tokenExpiresAt > Date.now()
+          ) {
+            return {
+              text: `沿用上次连接码（约剩 ${formatRemainingCompact(saved.tokenExpiresAt - Date.now())}，手机自动重连）`,
+              expired: false
+            }
+          }
+          return {
+            text: '沿用手机现有连接码（若已过期请点下方刷新）',
+            expired: false
+          }
+        }
+        return { text: '已生成（若需重扫请点下方刷新）', expired: false }
+      }
+
+      function formatQrValidity(ts, kind) {
+        if (kind === 'legacy' || !Number.isFinite(ts)) {
+          return '含本机连接信息，请勿截图分享'
+        }
+        return `本连接码有效至 ${formatClockTarget(ts)}（24 小时）· 含敏感连接信息，请勿截图分享`
       }
 
       function readSavedName() {
@@ -973,39 +1096,87 @@
         }
       }
 
+      function drawQr(canvas, size, bits, targetCss) {
+        const total = size + QR_QUIET_MODULES * 2
+        const dpr = window.devicePixelRatio || 1
+        const internalScale = Math.max(4, Math.ceil((targetCss * dpr) / total))
+        const px = total * internalScale
+        canvas.width = canvas.height = px
+        const ctx = canvas.getContext('2d')
+        ctx.fillStyle = '#ffffff'
+        ctx.fillRect(0, 0, px, px)
+        ctx.fillStyle = '#000000'
+        for (let i = 0; i < bits.length; i++) {
+          if (bits[i] === '1') {
+            ctx.fillRect(
+              (QR_QUIET_MODULES + (i % size)) * internalScale,
+              (QR_QUIET_MODULES + Math.floor(i / size)) * internalScale,
+              internalScale,
+              internalScale
+            )
+          }
+        }
+        canvas.style.width = `${targetCss}px`
+        canvas.style.height = `${targetCss}px`
+      }
+
+      function closeQrModal() {
+        const modal = el('qrModal')
+        if (modal.hidden) return
+        modal.hidden = true
+        const zoomCanvas = el('qrZoom')
+        zoomCanvas.width = 0
+        zoomCanvas.style.removeProperty('width')
+        zoomCanvas.style.removeProperty('height')
+      }
+
+      function fitQrModal() {
+        if (el('qrModal').hidden || !currentQr) return
+        const targetCss = Math.max(
+          180,
+          Math.floor(Math.min(window.innerWidth - 64, window.innerHeight - 130, 480))
+        )
+        drawQr(el('qrZoom'), currentQr.size, currentQr.bits, targetCss)
+      }
+
+      function openQrModal() {
+        if (!currentQr || el('qrCard').hidden) return
+        el('qrModal').hidden = false
+        fitQrModal()
+        el('closeModalBtn').focus()
+      }
+
       function clearQr() {
         clearTimeout(qrTimer)
         clearInterval(qrInterval)
         qrTimer = null
         qrInterval = null
         qrDeadline = 0
+        currentQr = null
         currentPairingCode = ''
         currentQrKind = null
         currentQrCompact = false
+        closeQrModal()
         const canvas = el('qr')
         canvas.width = 0
         canvas.style.removeProperty('width')
+        canvas.style.removeProperty('height')
         el('qrCard').hidden = true
         el('copyCodeBtn').hidden = true
       }
 
       function fitQr() {
-        const canvas = el('qr')
-        if (document.hidden || el('qrCard').hidden || !canvas.width) return
-        const dpr = window.devicePixelRatio || 1
-        const cardStyle = getComputedStyle(el('qrCard'))
-        const cardInner =
-          el('qrCard').clientWidth -
-          parseFloat(cardStyle.paddingLeft) -
-          parseFloat(cardStyle.paddingRight)
-        const frameInner = Math.max(160, Math.floor(cardInner - 26))
+        if (document.hidden || el('qrCard').hidden || !currentQr) return
+        const frameInner = Math.max(160, Math.floor(el('qrCard').clientWidth - 22))
         const maxCss = currentQrCompact
           ? Math.min(240, frameInner)
-          : Math.min(340, frameInner)
-        const maxPx = Math.floor(Math.min(maxCss, window.innerHeight * 0.58) * dpr)
-        const scale = Math.floor(maxPx / canvas.width)
-        const cssWidth = scale >= 2 ? (scale * canvas.width) / dpr : maxPx / dpr
-        canvas.style.width = `${Math.max(140, Math.floor(cssWidth))}px`
+          : Math.min(320, frameInner)
+        const targetCss = Math.max(
+          160,
+          Math.min(maxCss, Math.floor(window.innerHeight * 0.62))
+        )
+        drawQr(el('qr'), currentQr.size, currentQr.bits, targetCss)
+        fitQrModal()
       }
 
       function watchScale() {
@@ -1026,24 +1197,13 @@
         const remainingMs = Math.max(0, qrDeadline - Date.now())
         const seconds = Math.ceil(remainingMs / 1000)
         el('countdownText').textContent = `${seconds} 秒后自动隐藏`
-        el('countdownFill').style.width = `${(remainingMs / 60000) * 100}%`
+        el('countdownFill').style.width = `${(remainingMs / QR_TTL_MS) * 100}%`
       }
 
       function showQr(result, kind) {
         clearQr()
         const { size, bits, pairingCode, pairingUrl, tokenExpiresAt } = result
-        const canvas = el('qr')
-        const quiet = 2
-        canvas.width = canvas.height = size + quiet * 2
-        const ctx = canvas.getContext('2d')
-        ctx.fillStyle = '#ffffff'
-        ctx.fillRect(0, 0, canvas.width, canvas.height)
-        ctx.fillStyle = '#000000'
-        for (let i = 0; i < bits.length; i++) {
-          if (bits[i] === '1') {
-            ctx.fillRect(quiet + (i % size), quiet + Math.floor(i / size), 1, 1)
-          }
-        }
+        currentQr = { size, bits }
         currentQrKind = kind
         currentPairingCode =
           typeof pairingCode === 'string'
@@ -1053,14 +1213,26 @@
               : ''
         currentQrCompact = size <= 75
         el('copyCodeBtn').hidden = !currentPairingCode
-        el('qrValidity').textContent = formatQrValidity(tokenExpiresAt)
+        el('qrValidity').textContent = formatQrValidity(tokenExpiresAt, kind)
+
+        if (kind === 'legacy') {
+          el('qrStep1').textContent =
+            '在手机 Orca 内的「扫描二维码」扫码完成连接（勿用 iPhone 系统相机直接扫）。'
+          el('qrStep2').hidden = true
+        } else {
+          el('qrStep1').textContent =
+            '首次连接：打开手机 Orca 内的「扫描二维码」（或「配对电脑」），扫码或点「复制连接码」发到手机粘贴（勿用 iPhone 系统相机直接扫）。'
+          el('qrStep2').textContent =
+            '24 小时到期续连：在手机上打开这台电脑，点「刷新连接码」重新扫码或粘贴，聊天记录全部保留。'
+          el('qrStep2').hidden = false
+        }
 
         el('qrCard').hidden = false
-        qrDeadline = Date.now() + 60000
+        qrDeadline = Date.now() + QR_TTL_MS
         el('countdownFill').style.width = '100%'
         updateCountdown()
         qrInterval = setInterval(updateCountdown, 500)
-        qrTimer = setTimeout(clearQr, 60000)
+        qrTimer = setTimeout(clearQr, QR_TTL_MS)
         fitQr()
         el('qrCard').scrollIntoView({ block: 'nearest' })
       }
@@ -1077,6 +1249,7 @@
           defaultTunnelName = '',
           namedTunnel = null,
           tunnelUrl = null,
+          tunnelId = null,
           tokenExpiresAt = null
         } = result
 
@@ -1113,42 +1286,57 @@
         const pending = busy || !!result.busy
         const runningNamed = active && mode === 'named'
         const runningEphemeral = active && mode === 'ephemeral'
+        const isRunning = runningNamed || runningEphemeral
 
         el('switchBanner').hidden = !runningEphemeral
         el('switchModeBtn').disabled = pending
 
         const nameOk = validateNameInput()
-        el('stoppedActions').hidden = runningNamed
-        el('runningSection').hidden = !runningNamed
+        el('stoppedActions').hidden = isRunning
+        el('runningSection').hidden = !isRunning
 
-        el('startWithQrBtn').disabled = pending || runningEphemeral || !nameOk
-        el('startQuietBtn').disabled = pending || runningEphemeral || !nameOk
+        el('startQuietBtn').textContent = readHasPairedBefore()
+          ? '直接开启（沿用 24 小时内的连接码）'
+          : '直接开启（手机已有未过期连接码）'
+
+        el('startWithQrBtn').disabled = pending || isRunning || !nameOk
+        el('startQuietBtn').disabled = pending || isRunning || !nameOk
         el('refreshCodeBtn').disabled = pending || !sessionId
         el('stopBtn').disabled = pending
 
         el('tunnelName').disabled = pending || runningNamed
         el('nameLockedHint').hidden = !runningNamed
 
-        if (runningNamed) {
-          el('activeNamedTunnel').textContent = namedTunnel || effectiveTunnelName()
-          el('activeNamedTunnel').title = namedTunnel || effectiveTunnelName()
-          const urlText = tunnelUrl || '等待地址…'
-          el('activeTunnelUrl').textContent = urlText
-          el('activeTunnelUrl').title = tunnelUrl || ''
-          el('copyUrlBtn').hidden = !tunnelUrl
-          el('activeTokenExpiry').textContent = formatReadoutExpiry(tokenExpiresAt)
+        if (isRunning) {
+          const activeName = namedTunnel || effectiveTunnelName()
+          el('channelRowLabel').textContent = runningNamed ? '固定通道' : '临时通道'
+          const channelDisplay = runningNamed ? activeName : tunnelId || '一次性私有通道'
+          el('activeChannelValue').textContent = channelDisplay
+          el('activeChannelValue').title = channelDisplay
+
+          const expiry = formatReadoutExpiry(tokenExpiresAt, mode, activeName)
+          const expiryEl = el('activeTokenExpiry')
+          expiryEl.textContent = expiry.text
+          expiryEl.classList.toggle('expiry-warn', expiry.expired)
+
+          const refreshBtn = el('refreshCodeBtn')
+          refreshBtn.classList.toggle('btn-primary', expiry.expired)
+          refreshBtn.classList.toggle('btn-secondary', !expiry.expired)
+        } else {
+          el('activeTokenExpiry').classList.remove('expiry-warn')
+          el('refreshCodeBtn').classList.remove('btn-primary')
+          el('refreshCodeBtn').classList.add('btn-secondary')
         }
 
-        el('createEphemeralBtn').hidden = runningEphemeral
-        el('createEphemeralBtn').disabled = pending || runningNamed
-        el('ephemeralRunningRow').hidden = !runningEphemeral
-        el('refreshEphemeralBtn').disabled = pending || !sessionId
-        el('stopEphemeralBtn').disabled = pending
-        el('ephemeralConflictHint').hidden = !runningNamed
+        const hasUrl = isRunning && !!tunnelUrl
+        el('tunnelUrlSection').hidden = !hasUrl
+        if (hasUrl) {
+          el('activeTunnelUrl').textContent = tunnelUrl
+          el('activeTunnelUrl').title = tunnelUrl
+        }
 
-        el('startLegacyBtn').disabled = pending || active
-        el('manualCodeBtn').disabled = pending || !sessionId
-        el('configuredCodeBtn').disabled = pending || !sessionId
+        el('createEphemeralBtn').disabled = pending || isRunning
+        el('ephemeralConflictHint').hidden = !isRunning
       }
 
       async function refresh() {
@@ -1167,7 +1355,7 @@
           el('statusLabel').textContent = '未连接'
           el('alertBanner').hidden = false
           el('alertBanner').dataset.tone = 'error'
-          el('alertText').textContent = '无法读取插件状态，请检查插件进程。'
+          el('alertText').textContent = '暂时无法读取连接状态，请稍候或重新打开侧栏。'
           el('loginBtn').hidden = true
         } finally {
           if (ticket === poll) refreshing = false
@@ -1187,7 +1375,9 @@
           let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
           if (id !== generation) return
 
+          let effectiveAction = name
           if (name === 'login' && result?.signedIn) {
+            effectiveAction = lastAction.name
             const resumeInput =
               lastAction.name === 'connectNamed' || lastAction.name === 'startNamed'
                 ? { ...lastAction.input, name: lastAction.input?.name || effectiveTunnelName() }
@@ -1202,6 +1392,12 @@
           if (result?.error) {
             inlineError = result.error
           } else if (result?.bits) {
+            if (effectiveAction === 'connectNamed') {
+              recordLastMinted(
+                result.namedTunnel || input?.name || effectiveTunnelName(),
+                result.tokenExpiresAt
+              )
+            }
             const current = await refresh()
             if (
               id === generation &&
@@ -1224,7 +1420,7 @@
 
       el('startWithQrBtn').onclick = () => {
         if (!validateNameInput()) {
-          el('customNameDetails').open = true
+          el('settingsDetails').open = true
           return
         }
         const name = effectiveTunnelName()
@@ -1235,7 +1431,7 @@
 
       el('startQuietBtn').onclick = () => {
         if (!validateNameInput()) {
-          el('customNameDetails').open = true
+          el('settingsDetails').open = true
           return
         }
         const name = effectiveTunnelName()
@@ -1245,6 +1441,11 @@
       }
 
       el('refreshCodeBtn').onclick = () => {
+        if (lastStatus?.mode === 'ephemeral') {
+          lastAction = { name: 'connect', input: {}, qrKind: 'ephemeral' }
+          run('connect', {}, { qrKind: 'ephemeral' })
+          return
+        }
         const name = lastStatus?.namedTunnel || effectiveTunnelName()
         lastAction = { name: 'connectNamed', input: { name, showQr: true }, qrKind: 'named' }
         run('connectNamed', { name, showQr: true }, { qrKind: 'named' })
@@ -1254,7 +1455,7 @@
 
       el('switchModeBtn').onclick = () => {
         if (!validateNameInput()) {
-          el('customNameDetails').open = true
+          el('settingsDetails').open = true
           return
         }
         const name = effectiveTunnelName()
@@ -1272,15 +1473,20 @@
         run('connect', {}, { qrKind: 'ephemeral' })
       }
 
-      el('refreshEphemeralBtn').onclick = () => {
-        lastAction = { name: 'connect', input: {}, qrKind: 'ephemeral' }
-        run('connect', {}, { qrKind: 'ephemeral' })
-      }
-
-      el('stopEphemeralBtn').onclick = () => run('stop', {})
-
       el('loginBtn').onclick = () => run('login', {})
       el('hideQrBtn').onclick = clearQr
+      el('zoomQrBtn').onclick = openQrModal
+      el('qrFrame').onclick = openQrModal
+      el('closeModalBtn').onclick = closeQrModal
+      el('qrModal').onclick = (event) => {
+        if (event.target === el('qrModal')) closeQrModal()
+      }
+
+      document.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && !el('qrModal').hidden) {
+          closeQrModal()
+        }
+      })
 
       el('copyUrlBtn').onclick = () =>
         copyText(el('activeTunnelUrl').textContent, el('copyUrlBtn'), '已复制')
@@ -1300,21 +1506,6 @@
         el('tunnelName').value = value
         validateNameInput()
         if (lastStatus) render(lastStatus)
-      }
-
-      el('startLegacyBtn').onclick = () => run('start', {})
-      el('manualCodeBtn').onclick = () => run('code', null, { qrKind: 'legacy' })
-      el('configuredCodeBtn').onclick = () =>
-        run(
-          'code',
-          { clientId: el('client').value.trim(), tenantId: el('tenant').value.trim() },
-          { qrKind: 'legacy' }
-        )
-
-      for (const fieldId of ['client', 'tenant']) {
-        el(fieldId).addEventListener('input', () => {
-          if (currentQrKind === 'legacy') clearQr()
-        })
       }
 
       document.addEventListener('visibilitychange', () => {

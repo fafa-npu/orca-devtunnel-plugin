@@ -3,7 +3,7 @@
   "id": "ms-dev-tunnel",
   "name": "MS Dev Tunnel",
   "version": "0.2.2",
-  "description": "Windows 本机私有 Dev Tunnel 与离线 Orca 手机配对",
+  "description": "Windows 本机固定私有 Dev Tunnel，通过 24 小时连接码直连手机 Orca",
   "engines": {
     "orca": ">=1.4.306"
   },
@@ -16,13 +16,13 @@
         "id": "tunnel",
         "text": "Dev Tunnel",
         "icon": "plug",
-        "tooltip": "在 MS Dev Tunnel 侧栏查看和停止本机隧道"
+        "tooltip": "打开「手机远程连接」侧栏管理连接"
       }
     ],
     "panels": [
       {
         "id": "ms-dev-tunnel",
-        "title": "MS Dev Tunnel",
+        "title": "手机远程连接",
         "icon": "plug",
         "entry": "panel/index.html"
       }

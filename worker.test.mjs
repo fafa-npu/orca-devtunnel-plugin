@@ -1100,3 +1100,35 @@ test('stop() clears stale failure state after an error', async () => {
   assert.equal(cleared.state, '未开启')
   assert.equal(cleared.login, false)
 })
+
+test('parseCliJson handles CLI banners with {options}, unmatched braces, and nested JSON objects', () => {
+  assert.deepEqual(
+    parseCliJson(
+      'Welcome! Usage: devtunnel {command} [options]\r\nTip: {foo} and {unclosed\r\n{"tunnel":{"tunnelId":"a.use","note":"brace } inside string"}}'
+    ),
+    { tunnel: { tunnelId: 'a.use', note: 'brace } inside string' } }
+  )
+  assert.deepEqual(
+    parseCliJson('Notice: pass {} for defaults\n{"token":"a.b.c","scope":"connect"}\nTrailing {note}'),
+    { token: 'a.b.c', scope: 'connect' }
+  )
+  assert.throws(() => parseCliJson('Only {not: json} and {bad}'))
+})
+
+test('diagnostic recognizes AADSTS and expired token/login/session errors as auth_required', async () => {
+  for (const msg of [
+    'AADSTS700082: The refresh token has expired due to inactivity.',
+    'Please re-authenticate your Microsoft account.',
+    'Your token has expired. Run login again.',
+    'Login expired',
+    'Session expired'
+  ]) {
+    const { tunnel } = simulated(async () => {
+      throw Object.assign(new Error('auth'), { stderr: msg })
+    })
+    const res = await tunnel.connect()
+    assert.equal(res.login, true, `expected login=true for: ${msg}`)
+    assert.equal(tunnel.status().statusKind, 'auth_required')
+    assert.match(res.error, /仅电脑需要登录，手机无需登录/)
+  }
+})

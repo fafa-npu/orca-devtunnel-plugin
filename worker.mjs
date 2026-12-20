@@ -35,14 +35,63 @@ export function defaultTunnelName(name = computer) {
   return tunnelNamePattern.test(trimmed) ? trimmed : 'orca-desktop'
 }
 
+function findMatchingBrace(text, start) {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i]
+    if (inString) {
+      if (escaped) {
+        escaped = false
+      } else if (ch === '\\') {
+        escaped = true
+      } else if (ch === '"') {
+        inString = false
+      }
+      continue
+    }
+    if (ch === '"') {
+      inString = true
+    } else if (ch === '{') {
+      depth++
+    } else if (ch === '}') {
+      depth--
+      if (depth === 0) {
+        return i
+      }
+    }
+  }
+  return -1
+}
+
 export function parseCliJson(output) {
   const text = stripVTControlCharacters(String(output ?? '')).trim()
-  const jsonStart = text.indexOf('{')
-  const jsonEnd = text.lastIndexOf('}')
-  if (jsonStart === -1 || jsonEnd <= jsonStart) {
+  let lastValid
+  let found = false
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] !== '{') {
+      continue
+    }
+    const end = findMatchingBrace(text, i)
+    if (end === -1) {
+      continue
+    }
+    try {
+      const parsed = JSON.parse(text.slice(i, end + 1))
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        lastValid = parsed
+        found = true
+        i = end
+      }
+    } catch {
+      // Ignore non-JSON brace fragments in CLI banners.
+    }
+  }
+  if (!found) {
     throw new Error('Invalid CLI JSON output')
   }
-  return JSON.parse(text.slice(jsonStart, jsonEnd + 1))
+  return lastValid
 }
 
 async function cli(args) {
@@ -148,7 +197,7 @@ async function readLocal() {
     ['pair', '--mobile', '--address', '127.0.0.1', '--environment', 'local', '--json'],
     { ...options, timeout: 15000, maxBuffer: 512 * 1024 }
   )
-  return JSON.parse(stdout).result
+  return parseCliJson(stdout).result
 }
 
 export function localOffer(result) {
@@ -211,13 +260,17 @@ export function payload(offer, host, config) {
   return `orca-devtunnel:v1:${JSON.stringify({ mobile, clientId, tenantId })}`
 }
 
-const signIn = '需要先登录微软账号，才能开启远程连接。'
+const signIn = '需要先在当前电脑登录微软账号，才能开启远程连接（仅电脑需要登录，手机无需登录）。'
 function diagnostic(text) {
   const line = stripVTControlCharacters(text)
   if (/\b(?:access denied|forbidden|blocked by policy)\b/i.test(line)) {
     return '访问被拒绝，请停止并联系管理员。'
   }
-  if (/\bnot (?:logged|signed) in\b|\bplease (?:log|sign) in\b/i.test(line)) {
+  if (
+    /\bnot (?:logged|signed) in\b|\bplease (?:log|sign) in\b|\bAADSTS\d*\b|\bre-?authenticate\b|\b(?:token|login|session) (?:has )?expired\b/i.test(
+      line
+    )
+  ) {
     return signIn
   }
   if (/\b(?:unrecognized (?:command|option|argument)|unknown option)\b/i.test(line)) {
@@ -227,7 +280,7 @@ function diagnostic(text) {
     return '地址已被占用，请检查是否有重复的转发进程。'
   }
   if (/\b(?:rate limit exceeded|too many tunnels|tunnel limit)\b/i.test(line)) {
-    return '账号隧道配额已满，请先运行 devtunnel list 并删除闲置隧道。'
+    return '账号可用通道配额已满，请清理不再使用的通道后重试。'
   }
   return null
 }
@@ -640,7 +693,7 @@ export function controller(
       state = runningState(session)
       return { size, bits: data.join(''), sessionId: session.id, pairingCode: text }
     } catch {
-      return { error: '请检查本机配对及两个 ID（均须为非零 GUID）。', transient: true }
+      return { error: '无法生成连接码，请检查本机配对状态和填写的账号 ID 格式。', transient: true }
     }
   }
   async function exclusive(action, ownsHost = false) {
@@ -697,12 +750,12 @@ export function controller(
       const account = await run(['user', 'show'])
       const reason = diagnostic(account)
       if (reason || !account.trim()) {
-        return reason ?? '登录状态为空，请核对 devtunnel user show。'
+        return reason ?? '未读取到当前电脑的微软登录状态，请稍后重试或重新登录。'
       }
     } catch (error) {
       return (
         diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-        '无法确认登录状态，原因未知，请在本机核对 devtunnel user show。'
+        '无法确认当前电脑的微软登录状态，原因未知，请稍后重试。'
       )
     }
     return null
@@ -717,7 +770,7 @@ export function controller(
       return {
         error:
           diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-          '获取连接口令失败，原因未知，请核对 Dev Tunnels 版本与授权。'
+          '获取连接码失败，原因未知，请检查 Dev Tunnels 版本与账号权限。'
       }
     }
     if (running !== session || !session.host) {
@@ -727,7 +780,7 @@ export function controller(
     try {
       token = extractToken(raw)
     } catch {
-      return { error: '无法解析连接口令输出，请核对 Dev Tunnels 版本与授权。' }
+      return { error: '无法读取连接码结果，请检查 Dev Tunnels 版本与账号权限。' }
     }
     session.phase = '核对本机端口时'
     const offer = localOffer(await read())
@@ -740,7 +793,7 @@ export function controller(
       claims = connectTokenClaims(offer, host, token, target)
       text = connectPayload(offer, host, token, target)
     } catch {
-      return { error: '无法核对口令的隧道、权限或有效期，请检查组织策略。' }
+      return { error: '无法核对连接码的有效期或通道权限，请检查组织策略。' }
     }
     const tokenExpiresAt = claims.exp * 1000
     try {
@@ -815,7 +868,7 @@ export function controller(
       name = validateTunnelName(rawName)
     } catch {
       return {
-        error: '隧道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。',
+        error: '通道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。',
         transient: true
       }
     }
@@ -856,7 +909,7 @@ export function controller(
             return {
               error:
                 diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '无法查询命名隧道，原因未知，请核对 Dev Tunnels 版本与登录状态。'
+                '无法查询固定通道信息，原因未知，请检查 Dev Tunnels 版本与登录状态。'
             }
           }
         }
@@ -865,10 +918,10 @@ export function controller(
             const parsed = parseCliJson(showRaw)
             tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
           } catch {
-            return { error: '无法解析命名隧道信息，请核对 Dev Tunnels 版本。' }
+            return { error: '无法读取固定通道信息，请尝试更新 Dev Tunnels 工具。' }
           }
           if (hasAnonymousAccess(tunnelInfo)) {
-            return { error: '该命名隧道已开启匿名访问，为安全起见拒绝使用，请改用私有隧道名称。' }
+            return { error: '该固定通道已开启匿名访问，为安全起见拒绝使用，请更换私有通道名称。' }
           }
         } else {
           let createRaw
@@ -878,14 +931,14 @@ export function controller(
             return {
               error:
                 diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '创建命名隧道失败，原因未知，请核对名称与账号隧道配额。'
+                '创建固定通道失败，原因未知，请检查通道名称与账号配额。'
             }
           }
           try {
             const parsed = parseCliJson(createRaw)
             tunnelInfo = parsed?.tunnel && typeof parsed.tunnel === 'object' ? parsed.tunnel : parsed
           } catch {
-            return { error: '无法解析创建隧道输出，请核对 Dev Tunnels 版本。' }
+            return { error: '无法读取新建通道的结果，请尝试更新 Dev Tunnels 工具。' }
           }
         }
         if (epoch !== before || failure) {
@@ -900,7 +953,7 @@ export function controller(
             return {
               error:
                 diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '为命名隧道添加端口失败，原因未知，请核对 Dev Tunnels 版本与权限。'
+                '为固定通道配置本地端口失败，原因未知，请检查 Dev Tunnels 版本与权限。'
             }
           }
         }
