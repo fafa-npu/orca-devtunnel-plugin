@@ -413,6 +413,7 @@
         display: block;
         max-width: 100%;
         height: auto;
+        image-rendering: pixelated;
       }
 
       .countdown-block {
@@ -854,16 +855,22 @@
       const tunnelNameRe = /^[a-z0-9][a-z0-9-]{1,48}[a-z0-9]$/
       const QR_QUIET_MODULES = 4
       const QR_TTL_MS = 120000
+      const WHITE_RGBA = 0xffffffff
+      const BLACK_RGBA = new Uint32Array(new Uint8Array([0, 0, 0, 255]).buffer)[0]
+      const qrDrawCache = new WeakMap()
 
       let busy = false
       let generation = 0
       let poll = 0
+      let pollTimer = null
       let refreshing = false
       let sessionId = null
       let lastStatus = null
       let tunnelNameInitialized = false
       let defaultName = ''
       let inlineError = ''
+      let lastValidatedName = null
+      let lastNameValid = true
       let lastAction = { name: 'connectNamed', input: { showQr: true }, qrKind: 'named' }
 
       let qrTimer = null
@@ -873,6 +880,9 @@
       let currentPairingCode = ''
       let currentQrKind = null
       let currentQrCompact = false
+      let fitQrRaf = 0
+      let lastObservedWidth = 0
+      let lastQrLayout = null
 
       const statusLabels = {
         stopped: '未开启',
@@ -936,7 +946,14 @@
         return null
       }
 
+      let hasPairedBeforeCache = readHasPairedBefore()
+      let lastMintedCache = readLastMinted()
+
       function recordLastMinted(tunnelName, tokenExpiresAt) {
+        hasPairedBeforeCache = true
+        if (tunnelName && Number.isFinite(tokenExpiresAt)) {
+          lastMintedCache = { tunnelName, tokenExpiresAt }
+        }
         try {
           localStorage.setItem(pairedBeforeKey, '1')
           if (tunnelName && Number.isFinite(tokenExpiresAt)) {
@@ -964,7 +981,7 @@
           }
         }
         if (mode === 'named') {
-          const saved = readLastMinted()
+          const saved = lastMintedCache
           if (
             saved &&
             saved.tunnelName === activeTunnelName &&
@@ -1025,25 +1042,30 @@
         return value || defaultName
       }
 
-      function validateNameInput() {
+      function validateNameInput({ persist = false } = {}) {
         const raw = el('tunnelName').value.trim()
+        if (!persist && raw === lastValidatedName) return lastNameValid
+
         const input = el('tunnelName')
         const box = el('nameValidation')
         const hint = el('nameHint')
         const suggestBtn = el('nameSuggestBtn')
 
+        lastValidatedName = raw
         if (!raw) {
           input.removeAttribute('aria-invalid')
           box.hidden = true
           suggestBtn.hidden = true
-          if (tunnelNameInitialized) saveTunnelName('')
+          if (persist && tunnelNameInitialized) saveTunnelName('')
+          lastNameValid = true
           return true
         }
         if (tunnelNameRe.test(raw)) {
           input.removeAttribute('aria-invalid')
           box.hidden = true
           suggestBtn.hidden = true
-          saveTunnelName(raw)
+          if (persist) saveTunnelName(raw)
+          lastNameValid = true
           return true
         }
 
@@ -1060,6 +1082,7 @@
           suggestBtn.hidden = true
         }
         box.hidden = false
+        lastNameValid = false
         return false
       }
 
@@ -1097,27 +1120,43 @@
       }
 
       function drawQr(canvas, size, bits, targetCss) {
-        const total = size + QR_QUIET_MODULES * 2
         const dpr = window.devicePixelRatio || 1
-        const internalScale = Math.max(4, Math.ceil((targetCss * dpr) / total))
+        const prev = qrDrawCache.get(canvas)
+        if (
+          prev &&
+          prev.size === size &&
+          prev.bits === bits &&
+          prev.targetCss === targetCss &&
+          prev.dpr === dpr
+        ) {
+          return
+        }
+        const total = size + QR_QUIET_MODULES * 2
+        // ponytail: cap scale at 4 + single ImageData upload instead of ~10k fillRect calls
+        const internalScale = Math.min(4, Math.max(2, Math.ceil((targetCss * dpr) / total)))
         const px = total * internalScale
-        canvas.width = canvas.height = px
+        if (canvas.width !== px || canvas.height !== px) {
+          canvas.width = canvas.height = px
+        }
         const ctx = canvas.getContext('2d')
-        ctx.fillStyle = '#ffffff'
-        ctx.fillRect(0, 0, px, px)
-        ctx.fillStyle = '#000000'
+        const img = ctx.createImageData(px, px)
+        const buf = new Uint32Array(img.data.buffer, img.data.byteOffset, px * px)
+        buf.fill(WHITE_RGBA)
         for (let i = 0; i < bits.length; i++) {
-          if (bits[i] === '1') {
-            ctx.fillRect(
-              (QR_QUIET_MODULES + (i % size)) * internalScale,
-              (QR_QUIET_MODULES + Math.floor(i / size)) * internalScale,
-              internalScale,
-              internalScale
-            )
+          if (bits[i] !== '1') continue
+          const x0 = (QR_QUIET_MODULES + (i % size)) * internalScale
+          const y0 = (QR_QUIET_MODULES + Math.floor(i / size)) * internalScale
+          for (let dy = 0; dy < internalScale; dy++) {
+            const row = (y0 + dy) * px + x0
+            for (let dx = 0; dx < internalScale; dx++) {
+              buf[row + dx] = BLACK_RGBA
+            }
           }
         }
+        ctx.putImageData(img, 0, 0)
         canvas.style.width = `${targetCss}px`
         canvas.style.height = `${targetCss}px`
+        qrDrawCache.set(canvas, { size, bits, targetCss, dpr })
       }
 
       function closeQrModal() {
@@ -1125,6 +1164,7 @@
         if (modal.hidden) return
         modal.hidden = true
         const zoomCanvas = el('qrZoom')
+        qrDrawCache.delete(zoomCanvas)
         zoomCanvas.width = 0
         zoomCanvas.style.removeProperty('width')
         zoomCanvas.style.removeProperty('height')
@@ -1147,8 +1187,22 @@
       }
 
       function clearQr() {
+        if (
+          !currentQr &&
+          !qrTimer &&
+          !qrInterval &&
+          !fitQrRaf &&
+          el('qrCard').hidden &&
+          el('qrModal').hidden
+        ) {
+          return
+        }
         clearTimeout(qrTimer)
         clearInterval(qrInterval)
+        if (fitQrRaf) {
+          cancelAnimationFrame(fitQrRaf)
+          fitQrRaf = 0
+        }
         qrTimer = null
         qrInterval = null
         qrDeadline = 0
@@ -1156,8 +1210,11 @@
         currentPairingCode = ''
         currentQrKind = null
         currentQrCompact = false
+        lastObservedWidth = 0
+        lastQrLayout = null
         closeQrModal()
         const canvas = el('qr')
+        qrDrawCache.delete(canvas)
         canvas.width = 0
         canvas.style.removeProperty('width')
         canvas.style.removeProperty('height')
@@ -1167,31 +1224,75 @@
 
       function fitQr() {
         if (document.hidden || el('qrCard').hidden || !currentQr) return
-        const frameInner = Math.max(160, Math.floor(el('qrCard').clientWidth - 22))
+        const cardWidth = el('qrCard').clientWidth
+        if (cardWidth <= 0) return
+        const winW = window.innerWidth
+        const winH = window.innerHeight
+        const frameInner = Math.max(160, Math.floor(cardWidth - 22))
         const maxCss = currentQrCompact
           ? Math.min(240, frameInner)
           : Math.min(320, frameInner)
-        const targetCss = Math.max(
+        let targetCss = Math.max(
           160,
-          Math.min(maxCss, Math.floor(window.innerHeight * 0.62))
+          Math.min(maxCss, Math.floor(winH * 0.62))
         )
+        // ponytail: prevent scrollbar-induced 2-state width oscillation when window size is unchanged
+        if (
+          lastQrLayout &&
+          lastQrLayout.winW === winW &&
+          lastQrLayout.winH === winH &&
+          targetCss > lastQrLayout.targetCss
+        ) {
+          targetCss = lastQrLayout.targetCss
+        }
+        lastQrLayout = { winW, winH, targetCss }
         drawQr(el('qr'), currentQr.size, currentQr.bits, targetCss)
         fitQrModal()
       }
 
+      function scheduleFitQr() {
+        if (fitQrRaf || document.hidden || el('qrCard').hidden || !currentQr) return
+        fitQrRaf = requestAnimationFrame(() => {
+          fitQrRaf = 0
+          fitQr()
+        })
+      }
+
+      let scaleMql = null
+      let scaleHandler = null
+      let watchedDpr = 0
+
       function watchScale() {
-        matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`).addEventListener(
-          'change',
-          () => {
-            watchScale()
-            fitQr()
-          },
-          { once: true }
-        )
+        const dpr = window.devicePixelRatio || 1
+        if (scaleMql && scaleHandler) {
+          scaleMql.removeEventListener('change', scaleHandler)
+          scaleMql = null
+          scaleHandler = null
+        }
+        watchedDpr = dpr
+        const mql = matchMedia(`(resolution: ${dpr}dppx)`)
+        if (!mql.matches) return
+        scaleMql = mql
+        scaleHandler = (e) => {
+          if (e.matches) return
+          if ((window.devicePixelRatio || 1) === watchedDpr) return
+          watchScale()
+          scheduleFitQr()
+        }
+        mql.addEventListener('change', scaleHandler, { once: true })
       }
       watchScale()
-      window.addEventListener('resize', fitQr)
-      new ResizeObserver(fitQr).observe(el('qrCard'))
+      window.addEventListener('resize', () => {
+        if ((window.devicePixelRatio || 1) !== watchedDpr) watchScale()
+        scheduleFitQr()
+      })
+      new ResizeObserver((entries) => {
+        const entry = entries[entries.length - 1]
+        const width = Math.round(entry?.contentRect?.width ?? 0)
+        if (!width || width === lastObservedWidth) return
+        lastObservedWidth = width
+        scheduleFitQr()
+      }).observe(el('qrCard'))
 
       function updateCountdown() {
         const remainingMs = Math.max(0, qrDeadline - Date.now())
@@ -1295,7 +1396,7 @@
         el('stoppedActions').hidden = isRunning
         el('runningSection').hidden = !isRunning
 
-        el('startQuietBtn').textContent = readHasPairedBefore()
+        el('startQuietBtn').textContent = hasPairedBeforeCache
           ? '直接开启（沿用 24 小时内的连接码）'
           : '直接开启（手机已有未过期连接码）'
 
@@ -1343,7 +1444,7 @@
         const ticket = ++poll
         refreshing = true
         try {
-          const result = await orca.plugin.request('status', {})
+          const result = await orca.plugin.request('status', {}, { timeoutMs: 8000 })
           if (ticket !== poll) return
           render(result)
           return result
@@ -1362,6 +1463,22 @@
         }
       }
 
+      function pollDelayMs() {
+        return busy || lastStatus?.busy || lastStatus?.statusKind === 'starting' ? 1500 : 3000
+      }
+
+      function schedulePoll() {
+        clearTimeout(pollTimer)
+        pollTimer = null
+        if (document.hidden) return
+        pollTimer = setTimeout(async () => {
+          pollTimer = null
+          if (document.hidden) return
+          if (!refreshing) await refresh()
+          schedulePoll()
+        }, pollDelayMs())
+      }
+
       async function run(name, input, { qrKind = null } = {}) {
         if (busy) return
         busy = true
@@ -1371,6 +1488,7 @@
         refreshing = false
         if (name === 'stop') clearQr()
         if (lastStatus) render(lastStatus)
+        schedulePoll()
         try {
           let result = await orca.plugin.request(name, input, { timeoutMs: 110000 })
           if (id !== generation) return
@@ -1415,6 +1533,7 @@
         } finally {
           busy = false
           await refresh()
+          schedulePoll()
         }
       }
 
@@ -1496,7 +1615,7 @@
 
       el('tunnelName').addEventListener('input', () => {
         inlineError = ''
-        validateNameInput()
+        validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
       })
 
@@ -1504,23 +1623,22 @@
         const value = el('nameSuggestBtn').dataset.value || ''
         if (!value) return
         el('tunnelName').value = value
-        validateNameInput()
+        validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
       }
 
       document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
+          clearTimeout(pollTimer)
+          pollTimer = null
           // Only hide the QR canvas; never abort an in-flight login or connection flow.
           clearQr()
         } else {
-          refresh()
+          refresh().finally(schedulePoll)
         }
       })
 
-      refresh()
-      setInterval(() => {
-        if (!document.hidden && !refreshing) refresh()
-      }, 1000)
+      refresh().finally(schedulePoll)
     </script>
   </body>
 </html>
