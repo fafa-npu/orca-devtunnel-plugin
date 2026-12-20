@@ -19,6 +19,7 @@ import {
   tunnelTarget,
   validateTunnelName,
   verifySinglePort,
+  verifyStrictPortShow,
   verifyStrictPrivateAcl
 } from './worker.mjs'
 import qr from './qr.mjs'
@@ -29,6 +30,18 @@ const privateShow = (tunnelId = 'sample.use', portNumber = 6768, extra = {}) =>
       tunnelId,
       ports: [{ portNumber, protocol: 'http' }],
       accessControl: [],
+      ...extra
+    }
+  })
+
+const privatePortShow = (tunnelId = 'sample.use', portNumber = 6768, extra = {}) =>
+  JSON.stringify({
+    port: {
+      tunnelId,
+      portNumber,
+      protocol: 'http',
+      accessControl: [],
+      clientConnections: 0,
       ...extra
     }
   })
@@ -96,6 +109,10 @@ test('one click only mints connect for the private process and refuses wider or 
       if (args[0] === 'show') {
         assert.deepEqual(args, ['show', 'sample.use', '--json'])
         return privateShow('sample.use')
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        assert.deepEqual(args, ['port', 'show', 'sample.use', '-p', '6768', '--json'])
+        return privatePortShow('sample.use')
       }
       assert.deepEqual(args, ['token', 'sample.use', '--scopes', 'connect', '--json'])
       if (refused) {
@@ -196,8 +213,14 @@ test('start is exclusive, handles split CLI output, returns an offline matrix an
 })
 
 function simulated(
-  run = async ([command, target]) =>
-    command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
+  run = async ([command, sub, target]) =>
+    command === 'user'
+      ? 'signed in'
+      : command === 'show'
+        ? privateShow(sub)
+        : command === 'port' && sub === 'show'
+          ? privatePortShow(target)
+          : token()
 ) {
   const child = Object.assign(new EventEmitter(), {
     stdout: new EventEmitter(),
@@ -235,12 +258,15 @@ test('close before address keeps the first safe diagnostic, including a split fi
 test('host exit beats a late token error and does not restart on duplicate requests', async () => {
   const pending = Promise.withResolvers()
   const requested = Promise.withResolvers()
-  const { child, tunnel } = simulated(async ([command, target]) => {
+  const { child, tunnel } = simulated(async ([command, sub, target]) => {
     if (command === 'user') {
       return 'signed in'
     }
     if (command === 'show') {
-      return privateShow(target)
+      return privateShow(sub)
+    }
+    if (command === 'port' && sub === 'show') {
+      return privatePortShow(target)
     }
     requested.resolve()
     return pending.promise
@@ -314,8 +340,14 @@ test('a late invalid offer cannot mask a host exit during port verification', as
       return { available: false }
     },
     () => child,
-    async ([command, target]) =>
-      command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
+    async ([command, sub, target]) =>
+      command === 'user'
+        ? 'signed in'
+        : command === 'show'
+          ? privateShow(sub)
+          : command === 'port' && sub === 'show'
+            ? privatePortShow(target)
+            : token()
   )
   await tunnel.start()
   child.stdout.emit('data', `https://${host}\nReady to accept connections for tunnel: sample.use\n`)
@@ -393,8 +425,14 @@ test('connect drains a split final HTTP failure after exit and ignores stale chi
       }
       return current
     },
-    async ([command, target]) =>
-      command === 'user' ? 'signed in' : command === 'show' ? privateShow(target) : token()
+    async ([command, sub, target]) =>
+      command === 'user'
+        ? 'signed in'
+        : command === 'show'
+          ? privateShow(sub)
+          : command === 'port' && sub === 'show'
+            ? privatePortShow(target)
+            : token()
   )
   const first = await tunnel.connect()
   assert.equal(
@@ -575,6 +613,7 @@ test('uses real tunnel ID from Ready line and parses JSON or multiline token out
     async (args) => {
       if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') return privateShow(realTarget)
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(realTarget)
       seenArgs = args
       return JSON.stringify({ tunneldId: realTarget, scope: 'connect', token: realJwt })
     }
@@ -646,9 +685,12 @@ test('named tunnel creates private tunnel when show returns not found, adds port
         createdOnServer = true
         return JSON.stringify({ tunnel: { tunnelId: fullId, ports: [], accessControl: [] } })
       }
-      if (args[0] === 'port') {
+      if (args[0] === 'port' && args[1] === 'create') {
         portAddedOnServer = true
         return JSON.stringify({ portNumber: 6768, protocol: 'http' })
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow(fullId)
       }
       if (args[0] === 'token') {
         return JSON.stringify({ tunneldId: fullId, scope: 'connect', token: namedJwt })
@@ -663,6 +705,7 @@ test('named tunnel creates private tunnel when show returns not found, adds port
     ['create', name, '--expiration', '30d', '--json'],
     ['port', 'create', name, '-p', '6768', '--protocol', 'http', '--json'],
     ['show', name, '--json'],
+    ['port', 'show', name, '-p', '6768', '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
   assert.deepEqual(launchArgs, ['6768', name])
@@ -743,6 +786,9 @@ test('named tunnel reuses running host without respawning and refreshes 24h toke
           }
         })
       }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow(fullId)
+      }
       if (args[0] === 'token') {
         tokenCount++
         return JSON.stringify({ token: tokenCount === 1 ? jwt1 : jwt2 })
@@ -761,6 +807,7 @@ test('named tunnel reuses running host without respawning and refreshes 24h toke
   assert.deepEqual(cliCalls, [
     ['user', 'show'],
     ['show', name, '--json'],
+    ['port', 'show', name, '-p', '6768', '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
 
@@ -775,8 +822,10 @@ test('named tunnel reuses running host without respawning and refreshes 24h toke
   assert.deepEqual(cliCalls, [
     ['user', 'show'],
     ['show', name, '--json'],
+    ['port', 'show', name, '-p', '6768', '--json'],
     ['token', fullId, '--scopes', 'connect', '--json'],
     ['show', name, '--json'],
+    ['port', 'show', name, '-p', '6768', '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
   tunnel.stop()
@@ -833,8 +882,11 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show, creat
           tunnel: { tunnelId: fullId, ports: [], accessControl: [] }
         })}`
       }
-      if (args[0] === 'port') {
+      if (args[0] === 'port' && args[1] === 'create') {
         return `${banner}${JSON.stringify({ portNumber: 6768, protocol: 'http' })}`
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return `${banner}${privatePortShow(fullId)}`
       }
       if (args[0] === 'token') {
         return `${banner}${JSON.stringify({ tunneldId: fullId, scope: 'connect', token: bannerJwt })}`
@@ -851,7 +903,7 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show, creat
   assert.equal(created.tokenExpiresAt, 4102444800 * 1000)
   tunnel.stop()
 
-  // Path 2: banner before show + token JSON (reuses existing tunnel without create/port create)
+  // Path 2: banner before show + port show + token JSON (reuses existing tunnel without create/port create)
   showReturnsFound = true
   cliCalls.length = 0
   const reused = await tunnel.connectNamed(name)
@@ -861,6 +913,7 @@ test('named tunnel handles CLI welcome/upgrade banner before JSON in show, creat
   assert.deepEqual(cliCalls, [
     ['user', 'show'],
     ['show', name, '--json'],
+    ['port', 'show', name, '-p', '6768', '--json'],
     ['token', fullId, '--scopes', 'connect', '--json']
   ])
   tunnel.stop()
@@ -989,6 +1042,9 @@ test('startNamed starts quietly without token or QR, connectNamed mints pairingC
           }
         })
       }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow(fullId)
+      }
       if (args[0] === 'token') {
         return JSON.stringify({ token: quietJwt })
       }
@@ -1092,6 +1148,9 @@ test('stopAndSwitch cleanly switches between named and ephemeral modes, and logi
             accessControl: []
           }
         })
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow(args[2])
       }
       if (args[0] === 'token') {
         return JSON.stringify({ token: args[1] === ephemTarget ? ephemJwt : namedJwt })
@@ -1465,6 +1524,9 @@ test('post-setup show re-verification and ephemeral/refresh tamper checks fail c
           }
         })
       }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow('orca-tamper.use')
+      }
       throw new Error(`Unexpected: ${args.join(' ')}`)
     }
   )
@@ -1632,6 +1694,7 @@ test('resetNamed stops running host (with forceKill fallback), deletes tunnel, a
       cliCalls.push(args)
       if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
       if (args[0] === 'show') return privateShow(`${name}.use`)
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(`${name}.use`)
       if (args[0] === 'delete') {
         if (deleteNotFound) {
           throw Object.assign(new Error('not found'), { stderr: 'Tunnel not found' })
@@ -1696,6 +1759,7 @@ test('devices and revokeDevice validate IDs, strip secrets, and never poison tun
     async (args) => {
       if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
       if (args[0] === 'show') return privateShow('orca-dev.use')
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow('orca-dev.use')
       throw new Error(`Unexpected: ${args.join(' ')}`)
     },
     async (args) => {
@@ -1834,4 +1898,173 @@ test('panel/index.html passes script syntax, DOM ID integrity, and watchdog/secu
     assert.ok(definedIds.has(id), `panel/index.html missing DOM element id="${id}"`)
   }
 })
+
+test('devtunnel port show catches port-level ACLs omitted by devtunnel show and fails closed on missing/invalid port ACL', async () => {
+  // Direct unit checks on verifyStrictPortShow
+  assert.equal(verifyStrictPortShow(privatePortShow('orca-live.asse', 6768), '6768'), null)
+  assert.equal(
+    verifyStrictPortShow(
+      privatePortShow('orca-live.asse', 6768, {
+        accessControl: [{ type: 'Anonymous', isDeny: true, scopes: ['connect'] }]
+      }),
+      '6768'
+    ),
+    null
+  )
+  assert.match(
+    verifyStrictPortShow(
+      privatePortShow('orca-live.asse', 6768, {
+        accessControl: [{ type: 'Anonymous', scopes: ['connect'] }]
+      }),
+      '6768'
+    ),
+    /端口 6768已开启匿名访问/
+  )
+  assert.match(
+    verifyStrictPortShow(
+      privatePortShow('orca-live.asse', 6768, {
+        accessControl: [{ type: 'Organization', subjects: ['msft'], scopes: ['connect'] }]
+      }),
+      '6768'
+    ),
+    /端口 6768已对组织或租户/
+  )
+  for (const badRaw of [
+    'not json',
+    JSON.stringify({ port: { tunnelId: 'a.asse', portNumber: 6768, protocol: 'http' } }),
+    JSON.stringify({
+      port: { tunnelId: 'a.asse', portNumber: 6768, protocol: 'http', accessControl: null }
+    }),
+    JSON.stringify({
+      port: { tunnelId: 'a.asse', portNumber: 6768, protocol: 'http', accessControl: 'none' }
+    }),
+    JSON.stringify({
+      port: { tunnelId: 'a.asse', portNumber: 6769, protocol: 'http', accessControl: [] }
+    }),
+    JSON.stringify({
+      port: { tunnelId: 'a.asse', portNumber: 6768, protocol: 'https', accessControl: [] }
+    })
+  ]) {
+    assert.ok(verifyStrictPortShow(badRaw, '6768'), `expected fail-closed for: ${badRaw}`)
+  }
+
+  // Exact real devtunnel CLI 1.0.2115 shape: show omits port.accessControl, while port show reveals anonymous/org ACL
+  const realShowShape = JSON.stringify({
+    tunnel: {
+      tunnelId: 'orca-real-shape.asse',
+      ports: [
+        {
+          portNumber: 6768,
+          protocol: 'http',
+          portUri: 'https://1p925j18-6768.asse.devtunnels.ms/',
+          status: '0 client connections'
+        }
+      ],
+      accessControl: []
+    }
+  })
+
+  for (const [portAcl, expected] of [
+    [[{ type: 'Anonymous', scopes: ['connect'] }], /端口 6768已开启匿名访问/],
+    [[{ type: 'Organization', subjects: ['tenant-id'], scopes: ['connect'] }], /端口 6768已对组织或租户/]
+  ]) {
+    let launched = false
+    const cliCalls = []
+    const t = controller(
+      async () => result(),
+      () => {
+        launched = true
+        throw new Error('must not launch')
+      },
+      async (args) => {
+        cliCalls.push(args)
+        if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+        if (args[0] === 'show') return realShowShape
+        if (args[0] === 'port' && args[1] === 'show') {
+          return privatePortShow('orca-real-shape.asse', 6768, { accessControl: portAcl })
+        }
+        throw new Error(`Unexpected: ${args.join(' ')}`)
+      }
+    )
+    const res = await t.startNamed({ name: 'orca-real-shape' })
+    assert.match(res.error, expected)
+    assert.equal(launched, false)
+    assert.equal(t.status().active, false)
+    assert.deepEqual(cliCalls, [
+      ['user', 'show'],
+      ['show', 'orca-real-shape', '--json'],
+      ['port', 'show', 'orca-real-shape', '-p', '6768', '--json']
+    ])
+  }
+
+  // Port show CLI failure fails closed and refuses to host
+  let launchedOnErr = false
+  const failPortShow = controller(
+    async () => result(),
+    () => {
+      launchedOnErr = true
+      throw new Error('must not launch')
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') return realShowShape
+      if (args[0] === 'port' && args[1] === 'show') {
+        throw Object.assign(new Error('failed'), { stderr: 'Unexpected error' })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const errRes = await failPortShow.startNamed({ name: 'orca-real-shape' })
+  assert.match(errRes.error, /无法查询通道端口访问控制信息/)
+  assert.equal(launchedOnErr, false)
+
+  // Refresh recheck catches out-of-band port-level ACL added after startup and stops running host
+  let portTampered = false
+  let kills = 0
+  const runningChild = Object.assign(new EventEmitter(), {
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    kill() {
+      kills++
+      this.emit('close', 0)
+      return true
+    }
+  })
+  const portTamperTunnel = controller(
+    async () => result(),
+    () => {
+      queueMicrotask(() => {
+        runningChild.stdout.emit('data', 'https://1p925j18-6768.asse.devtunnels.ms/\r\n')
+        runningChild.stdout.emit(
+          'data',
+          'Ready to accept connections for tunnel: orca-real-shape.asse\r\n'
+        )
+      })
+      return runningChild
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'show') return realShowShape
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow('orca-real-shape.asse', 6768, {
+          accessControl: portTampered ? [{ type: 'Anonymous', scopes: ['connect'] }] : []
+        })
+      }
+      throw new Error(`Unexpected: ${args.join(' ')}`)
+    }
+  )
+  const okStart = await portTamperTunnel.startNamed({ name: 'orca-real-shape' })
+  assert.ok(okStart.sessionId)
+  assert.equal(portTamperTunnel.status().securityVerified, true)
+
+  portTampered = true
+  const tamperRefresh = await portTamperTunnel.connectNamed({
+    name: 'orca-real-shape',
+    showQr: true
+  })
+  assert.match(tamperRefresh.error, /端口 6768已开启匿名访问/)
+  assert.equal(kills, 1)
+  assert.equal(portTamperTunnel.status().active, false)
+})
+
 

@@ -618,6 +618,36 @@ export function verifyStrictPrivateAcl(info) {
   return null
 }
 
+export function verifyStrictPortShow(raw, expectedPort) {
+  let portInfo
+  try {
+    const parsed = parseCliJson(raw)
+    portInfo =
+      parsed?.port && typeof parsed.port === 'object' && !Array.isArray(parsed.port)
+        ? parsed.port
+        : parsed
+  } catch {
+    return '无法读取通道端口安全信息，为安全起见拒绝使用。请尝试更新 Dev Tunnels 工具。'
+  }
+  if (!portInfo || typeof portInfo !== 'object' || Array.isArray(portInfo)) {
+    return '无法读取通道端口安全信息，为安全起见拒绝使用。请尝试更新 Dev Tunnels 工具。'
+  }
+  const targetPort = Number(expectedPort)
+  const actualPort = Number(portInfo.portNumber)
+  if (!Number.isInteger(targetPort) || !Number.isInteger(actualPort) || actualPort !== targetPort) {
+    return '无法核对通道端口编号，为安全起见拒绝使用。请重试或点击「重置通道」。'
+  }
+  const proto =
+    typeof portInfo.protocol === 'string' ? portInfo.protocol.trim().toLowerCase() : ''
+  if (proto !== 'http') {
+    return `该通道端口 ${targetPort} 的协议不符合安全要求（须为 http），为安全起见拒绝启动。请更换通道名称或点击「重置通道」。`
+  }
+  if (!Array.isArray(portInfo.accessControl)) {
+    return '无法确认通道端口访问控制列表，为安全起见拒绝使用。请更新 Dev Tunnels 工具或点击「重置通道」。'
+  }
+  return checkAclEntries(portInfo.accessControl, `端口 ${targetPort}`)
+}
+
 export function verifySinglePort(info, expectedPort, { allowEmpty = false } = {}) {
   if (!info || typeof info !== 'object' || Array.isArray(info) || !Array.isArray(info.ports)) {
     return {
@@ -1113,6 +1143,22 @@ export function controller(
     if (portCheck.error) {
       return { error: portCheck.error }
     }
+    if (!portCheck.needsPortCreate) {
+      let portRaw
+      try {
+        portRaw = await run(['port', 'show', targetOrName, '-p', String(port), '--json'])
+      } catch (error) {
+        return {
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '无法查询通道端口访问控制信息，为安全起见拒绝使用。请检查 Dev Tunnels 版本与登录状态。'
+        }
+      }
+      const portShowError = verifyStrictPortShow(portRaw, port)
+      if (portShowError) {
+        return { error: portShowError }
+      }
+    }
     return { info, needsPortCreate: !!portCheck.needsPortCreate }
   }
   function resolveKnownTunnelId(info) {
@@ -1547,14 +1593,15 @@ function registerProcessCleanup() {
   }
   process.once('exit', cleanup)
   process.once('beforeExit', cleanup)
-  process.once('SIGTERM', () => {
-    cleanup()
-    process.exit(0)
-  })
-  process.once('SIGINT', () => {
-    cleanup()
-    process.exit(0)
-  })
+  for (const sig of ['SIGTERM', 'SIGINT']) {
+    process.once(sig, () => {
+      cleanup()
+      // Defer termination to Orca's plugin host if it registered its own signal handler.
+      if (process.listenerCount(sig) === 0) {
+        process.exit(0)
+      }
+    })
+  }
 }
 
 export default function activate(orca) {
