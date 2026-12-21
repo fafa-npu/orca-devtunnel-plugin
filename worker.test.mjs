@@ -1,4 +1,7 @@
-import { readFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import http from 'node:http'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 import assert from 'node:assert/strict'
@@ -7,6 +10,7 @@ import {
   connectPayload,
   connectTokenClaims,
   controller,
+  createCustomManager,
   defaultTunnelName,
   executable,
   extractToken,
@@ -15,6 +19,7 @@ import {
   parseSignedInAccount,
   payload,
   redactSensitive,
+  statusBarSummary,
   tunnelHost,
   tunnelTarget,
   validateTunnelName,
@@ -22,6 +27,19 @@ import {
   verifyStrictPortShow,
   verifyStrictPrivateAcl
 } from './worker.mjs'
+import {
+  defaultStorePath,
+  extractHostConnections,
+  isHostTokenRefreshFailure,
+  loadCustomTunnels,
+  probeLocalHealth,
+  saveCustomTunnels,
+  validateCustomPort,
+  validateCustomTunnelConfig,
+  validateCustomTunnelId,
+  validateLocalHealthUrl,
+  verifyAnonymousModeAcl
+} from './custom-tunnels.mjs'
 import qr from './qr.mjs'
 
 const privateShow = (tunnelId = 'sample.use', portNumber = 6768, extra = {}) =>
@@ -1417,7 +1435,7 @@ test('post-setup show re-verification and ephemeral/refresh tamper checks fail c
     },
     async (args) => {
       cliCalls.push(args)
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') {
         showCount++
         if (showCount === 1) {
@@ -1474,7 +1492,7 @@ test('post-setup show re-verification and ephemeral/refresh tamper checks fail c
       return ephemChild
     },
     async (args) => {
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') {
         return JSON.stringify({
           tunnel: {
@@ -1514,7 +1532,7 @@ test('post-setup show re-verification and ephemeral/refresh tamper checks fail c
       return namedChild
     },
     async (args) => {
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') {
         return JSON.stringify({
           tunnel: {
@@ -1533,7 +1551,7 @@ test('post-setup show re-verification and ephemeral/refresh tamper checks fail c
   const started = await namedTamper.startNamed({ name: 'orca-tamper' })
   assert.ok(started.sessionId)
   assert.equal(namedTamper.status().securityVerified, true)
-  assert.equal(namedTamper.status().signedInAccount, 'huazha@microsoft.com')
+  assert.equal(namedTamper.status().signedInAccount, 'user@example.com')
   assert.equal(namedTamper.status().signedInProvider, 'Microsoft')
 
   tamper = true
@@ -1589,9 +1607,9 @@ test('connectTokenClaims enforces strict scope, exp, nbf, iat, and exact port bo
 })
 
 test('parseSignedInAccount parses accounts/providers and rejects empty or unknown user output', async () => {
-  assert.deepEqual(parseSignedInAccount('Logged in as huazha@microsoft.com using Microsoft.'), {
+  assert.deepEqual(parseSignedInAccount('Logged in as user@example.com using Microsoft.'), {
     signedIn: true,
-    account: 'huazha@microsoft.com',
+    account: 'user@example.com',
     provider: 'Microsoft'
   })
   assert.deepEqual(
@@ -1692,7 +1710,7 @@ test('resetNamed stops running host (with forceKill fallback), deletes tunnel, a
     },
     async (args) => {
       cliCalls.push(args)
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') return privateShow(`${name}.use`)
       if (args[0] === 'port' && args[1] === 'show') return privatePortShow(`${name}.use`)
       if (args[0] === 'delete') {
@@ -1757,7 +1775,7 @@ test('devices and revokeDevice validate IDs, strip secrets, and never poison tun
       return child
     },
     async (args) => {
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') return privateShow('orca-dev.use')
       if (args[0] === 'port' && args[1] === 'show') return privatePortShow('orca-dev.use')
       throw new Error(`Unexpected: ${args.join(' ')}`)
@@ -1978,7 +1996,7 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
       },
       async (args) => {
         cliCalls.push(args)
-        if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+        if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
         if (args[0] === 'show') return realShowShape
         if (args[0] === 'port' && args[1] === 'show') {
           return privatePortShow('orca-real-shape.asse', 6768, { accessControl: portAcl })
@@ -2006,7 +2024,7 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
       throw new Error('must not launch')
     },
     async (args) => {
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') return realShowShape
       if (args[0] === 'port' && args[1] === 'show') {
         throw Object.assign(new Error('failed'), { stderr: 'Unexpected error' })
@@ -2043,7 +2061,7 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
       return runningChild
     },
     async (args) => {
-      if (args[0] === 'user') return 'Logged in as huazha@microsoft.com using Microsoft.'
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
       if (args[0] === 'show') return realShowShape
       if (args[0] === 'port' && args[1] === 'show') {
         return privatePortShow('orca-real-shape.asse', 6768, {
@@ -2065,6 +2083,729 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
   assert.match(tamperRefresh.error, /端口 6768已开启匿名访问/)
   assert.equal(kills, 1)
   assert.equal(portTamperTunnel.status().active, false)
+})
+
+function makeTempStore(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-custom-tunnels-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  return { dir, file: join(dir, 'custom-tunnels.json') }
+}
+
+function makeFakeChild(pid = 9001, { stuckKill = false } = {}) {
+  const child = Object.assign(new EventEmitter(), {
+    pid,
+    stdout: new EventEmitter(),
+    stderr: new EventEmitter(),
+    killCalls: 0,
+    kill() {
+      this.killCalls++
+      if (stuckKill) {
+        return false
+      }
+      queueMicrotask(() => this.emit('close', 0, null))
+      return true
+    }
+  })
+  return child
+}
+
+test('custom tunnel config validation enforces tunnel ID, port bounds, SSRF-safe loopback health URL, and Orca port/name isolation', () => {
+  // Valid tunnel IDs (with and without .cluster suffix)
+  assert.equal(validateCustomTunnelId('my-webhook'), 'my-webhook')
+  assert.equal(validateCustomTunnelId('  my-service-01.asse  '), 'my-service-01.asse')
+  for (const badId of [
+    '',
+    'ab',
+    '-leading-dash',
+    'trailing-dash-',
+    'UpperCase',
+    'has space',
+    'semi;colon',
+    'two..dots',
+    'a.b.c',
+    'a'.repeat(61),
+    'valid-name.-bad'
+  ]) {
+    assert.throws(() => validateCustomTunnelId(badId), `expected reject for tunnelId=${badId}`)
+  }
+
+  // Ports 1024..65535 only
+  assert.equal(validateCustomPort(8080), 8080)
+  assert.equal(validateCustomPort('3000'), 3000)
+  for (const badPort of [0, 80, 443, 1023, 65536, -1, 8080.5, '08080', '8080abc', '', null]) {
+    assert.throws(() => validateCustomPort(badPort), `expected reject for port=${badPort}`)
+  }
+
+  // Loopback-only SSRF-proof health URLs matching port
+  assert.equal(validateLocalHealthUrl('', 8080), null)
+  assert.equal(validateLocalHealthUrl(null, 8080), null)
+  assert.equal(
+    validateLocalHealthUrl('http://127.0.0.1:8080/health?ok=1', 8080),
+    'http://127.0.0.1:8080/health?ok=1'
+  )
+  assert.equal(
+    validateLocalHealthUrl('http://localhost:8080/healthz', 8080),
+    'http://localhost:8080/healthz'
+  )
+  for (const badUrl of [
+    'https://127.0.0.1:8080/health',
+    'http://example.com:8080/health',
+    'http://169.254.169.254:8080/latest/meta-data',
+    'http://0.0.0.0:8080/health',
+    'http://[::1]:8080/health',
+    'http://127.0.0.1:9090/health',
+    'http://127.0.0.1/health',
+    'http://user:pass@127.0.0.1:8080/health',
+    'file:///etc/passwd'
+  ]) {
+    assert.throws(
+      () => validateLocalHealthUrl(badUrl, 8080),
+      `expected SSRF/invalid reject for healthUrl=${badUrl}`
+    )
+  }
+
+  // Defaults to private + autoRestart=true
+  const defaults = validateCustomTunnelConfig({
+    label: 'Webhook Local',
+    tunnelId: 'my-webhook-svc',
+    port: 8080
+  })
+  assert.equal(defaults.accessMode, 'private')
+  assert.equal(defaults.autoRestart, true)
+  assert.equal(defaults.healthUrl, null)
+  assert.ok(defaults.id)
+
+  // Hard block anonymous access on Orca RPC port 6768 and any dynamically detected Orca port
+  assert.throws(
+    () =>
+      validateCustomTunnelConfig({
+        label: 'Bad Anon',
+        tunnelId: 'bad-anon',
+        port: 6768,
+        accessMode: 'anonymous'
+      }),
+    /安全限制/
+  )
+  assert.throws(
+    () =>
+      validateCustomTunnelConfig(
+        {
+          label: 'Bad Dynamic Orca Port',
+          tunnelId: 'bad-anon-2',
+          port: 6770,
+          accessMode: 'anonymous'
+        },
+        { blockedPorts: new Set([6768, 6770]) }
+      ),
+    /安全限制/
+  )
+
+  // Block collision with primary mobile tunnel name (even with .cluster suffix)
+  assert.throws(
+    () =>
+      validateCustomTunnelConfig(
+        {
+          label: 'Collision',
+          tunnelId: 'orca-desktop.asse',
+          port: 8080,
+          accessMode: 'private'
+        },
+        { primaryNames: new Set(['orca-desktop']) }
+      ),
+    /主通道冲突/
+  )
+})
+
+test('custom tunnel persistence performs atomic writes, roundtrips cleanly, and survives corrupt JSON', (t) => {
+  const { dir, file } = makeTempStore(t)
+
+  // Path helper uses Windows LOCALAPPDATA safely
+  assert.equal(
+    defaultStorePath({
+      platform: 'win32',
+      env: { LOCALAPPDATA: 'C:\\Users\\alice\\AppData\\Local' },
+      home: 'C:\\Users\\alice'
+    }),
+    join('C:\\Users\\alice\\AppData\\Local', 'orca-devtunnel-plugin', 'custom-tunnels.json')
+  )
+
+  // Missing file -> clean empty list
+  assert.deepEqual(loadCustomTunnels(file), { tunnels: [], warning: null })
+
+  // Save & reload roundtrip with no leftover temp files
+  const items = [
+    validateCustomTunnelConfig({
+      id: 'svc-1',
+      label: 'Bot Webhook',
+      tunnelId: 'sample-webhook.asse',
+      port: 8080,
+      accessMode: 'anonymous',
+      healthUrl: 'http://127.0.0.1:8080/health',
+      autoRestart: true
+    }),
+    validateCustomTunnelConfig({
+      id: 'svc-2',
+      label: 'Local API',
+      tunnelId: 'sample-local-api',
+      port: 3000,
+      accessMode: 'private'
+    })
+  ]
+  saveCustomTunnels(file, items)
+  assert.deepEqual(readdirSync(dir), ['custom-tunnels.json'])
+  assert.deepEqual(loadCustomTunnels(file), { tunnels: items, warning: null })
+
+  // Corrupt JSON -> safe empty fallback with warning (never throws)
+  writeFileSync(file, '{not valid json', 'utf8')
+  const corrupt = loadCustomTunnels(file)
+  assert.deepEqual(corrupt.tunnels, [])
+  assert.ok(corrupt.warning)
+
+  // Partial invalid entries -> keeps valid ones, drops invalid (e.g. anonymous on 6768)
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      tunnels: [
+        items[0],
+        { id: 'bad', label: 'Unsafe', tunnelId: 'unsafe', port: 6768, accessMode: 'anonymous' }
+      ]
+    }),
+    'utf8'
+  )
+  const partial = loadCustomTunnels(file)
+  assert.equal(partial.tunnels.length, 1)
+  assert.equal(partial.tunnels[0].id, 'svc-1')
+  assert.ok(partial.warning)
+})
+
+test('custom tunnel lifecycle supports new private/anonymous creation, existing tunnel reuse, and fail-closed ACL checks', async (t) => {
+  const { file } = makeTempStore(t)
+  const cliCalls = []
+  const remoteTunnels = new Map([
+    [
+      'existing-bot.asse',
+      {
+        tunnelId: 'existing-bot.asse',
+        ports: [
+          {
+            portNumber: 8081,
+            protocol: 'http',
+            portUri: 'https://bot12345-8081.asse.devtunnels.ms/'
+          }
+        ],
+        accessControl: [{ type: 'Anonymous', scopes: ['connect'] }],
+        portAccessControl: []
+      }
+    ]
+  ])
+
+  const manager = createCustomManager({
+    storePath: file,
+    livenessIntervalMs: 0,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => new Set(['orca-primary']),
+    launch: (target) => {
+      const child = makeFakeChild(9100)
+      queueMicrotask(() => {
+        const entry = remoteTunnels.get(target)
+        const port = entry?.ports[0]?.portNumber ?? 8080
+        child.stdout.emit('data', `Hosting port ${port} at https://abc12345-${port}.asse.devtunnels.ms/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${target}\r\n`)
+      })
+      return child
+    },
+    run: async (args) => {
+      cliCalls.push(args)
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        const key = remoteTunnels.has(args[1]) ? args[1] : `${args[1]}.asse`
+        const found = remoteTunnels.get(key)
+        if (!found) {
+          throw Object.assign(new Error('not found'), { stderr: `Tunnel not found: ${args[1]}` })
+        }
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: found.tunnelId,
+            ports: found.ports,
+            accessControl: found.accessControl,
+            hostConnections: 1
+          }
+        })
+      }
+      if (args[0] === 'create') {
+        const fullId = `${args[1]}.asse`
+        remoteTunnels.set(fullId, {
+          tunnelId: fullId,
+          ports: [],
+          accessControl: [],
+          portAccessControl: []
+        })
+        return JSON.stringify({ tunnel: { tunnelId: fullId, ports: [], accessControl: [] } })
+      }
+      if (args[0] === 'port' && args[1] === 'create') {
+        const entry = remoteTunnels.get(args[2])
+        const p = Number(args[4])
+        entry.ports.push({ portNumber: p, protocol: 'http' })
+        return JSON.stringify({ portNumber: p, protocol: 'http' })
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        const key = remoteTunnels.has(args[2]) ? args[2] : `${args[2]}.asse`
+        const entry = remoteTunnels.get(key)
+        const portObj = entry.ports.find((p) => p.portNumber === Number(args[4]))
+        return JSON.stringify({
+          port: {
+            tunnelId: entry.tunnelId,
+            portNumber: portObj.portNumber,
+            protocol: portObj.protocol,
+            accessControl: entry.portAccessControl
+          }
+        })
+      }
+      if (args[0] === 'access' && args[1] === 'create') {
+        const entry = remoteTunnels.get(args[2])
+        entry.accessControl.push({ type: 'Anonymous', scopes: ['connect'] })
+        return JSON.stringify({ ok: true })
+      }
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    }
+  })
+
+  // 1. Reuse existing anonymous tunnel without destroying or recreating it
+  const savedReuse = await manager.save({
+    label: 'Webhook Bot',
+    tunnelId: 'existing-bot.asse',
+    port: 8081,
+    accessMode: 'anonymous'
+  })
+  assert.equal(savedReuse.ok, true)
+  const startedReuse = await manager.start({ id: savedReuse.tunnel.id })
+  assert.equal(startedReuse.ok, true)
+  assert.equal(startedReuse.tunnel.statusKind, 'running')
+  assert.equal(
+    cliCalls.some((a) => a[0] === 'create' || a[0] === 'delete' || a[0] === 'access'),
+    false
+  )
+
+  // Live edit restriction: core fields blocked while running, label edit allowed
+  const blockedEdit = await manager.save({
+    id: savedReuse.tunnel.id,
+    label: 'Webhook Bot',
+    tunnelId: 'existing-bot.asse',
+    port: 8082,
+    accessMode: 'anonymous'
+  })
+  assert.match(blockedEdit.error, /运行中不可修改/)
+  const okLabelEdit = await manager.save({
+    id: savedReuse.tunnel.id,
+    label: 'Webhook Bot Renamed',
+    tunnelId: 'existing-bot.asse',
+    port: 8081,
+    accessMode: 'anonymous'
+  })
+  assert.equal(okLabelEdit.ok, true)
+
+  // 2. Create brand new anonymous tunnel -> runs create + port create + access create (--anonymous --scopes connect) + re-verify
+  cliCalls.length = 0
+  const savedNewAnon = await manager.save({
+    label: 'New Webhook',
+    tunnelId: 'fresh-webhook',
+    port: 8085,
+    accessMode: 'anonymous'
+  })
+  assert.equal(savedNewAnon.ok, true)
+  const startedNewAnon = await manager.start({ id: savedNewAnon.tunnel.id })
+  assert.equal(startedNewAnon.ok, true)
+  assert.deepEqual(cliCalls, [
+    ['user', 'show'],
+    ['show', 'fresh-webhook', '--json'],
+    ['create', 'fresh-webhook', '--expiration', '30d', '--json'],
+    ['port', 'create', 'fresh-webhook.asse', '-p', '8085', '--protocol', 'http', '--json'],
+    ['access', 'create', 'fresh-webhook.asse', '--anonymous', '--scopes', 'connect', '--json'],
+    ['show', 'fresh-webhook.asse', '--json'],
+    ['port', 'show', 'fresh-webhook.asse', '-p', '8085', '--json']
+  ])
+
+  // 3. Create brand new private tunnel -> NEVER calls access create
+  cliCalls.length = 0
+  const savedPriv = await manager.save({
+    label: 'Private Service',
+    tunnelId: 'fresh-private',
+    port: 3001,
+    accessMode: 'private'
+  })
+  const startedPriv = await manager.start({ id: savedPriv.tunnel.id })
+  assert.equal(startedPriv.ok, true)
+  assert.equal(
+    cliCalls.some((a) => a[0] === 'access'),
+    false
+  )
+
+  // 4. Fail-closed checks: private mode rejects existing anonymous tunnel; anonymous mode rejects host/manage scope or extra ports
+  assert.match(
+    verifyAnonymousModeAcl({
+      tunnelId: 'a.asse',
+      accessControl: [{ type: 'Anonymous', scopes: ['connect', 'host'] }]
+    }),
+    /超出 connect 范围/
+  )
+  assert.match(
+    verifyAnonymousModeAcl({
+      tunnelId: 'a.asse',
+      accessControl: [{ type: 'Organization', scopes: ['connect'] }]
+    }),
+    /额外访问授权/
+  )
+
+  remoteTunnels.set('extra-port.asse', {
+    tunnelId: 'extra-port.asse',
+    ports: [
+      { portNumber: 8090, protocol: 'http' },
+      { portNumber: 9000, protocol: 'http' }
+    ],
+    accessControl: [{ type: 'Anonymous', scopes: ['connect'] }],
+    portAccessControl: []
+  })
+  const extraCfg = await manager.save({
+    label: 'Extra Port',
+    tunnelId: 'extra-port.asse',
+    port: 8090,
+    accessMode: 'anonymous'
+  })
+  const extraRes = await manager.start({ id: extraCfg.tunnel.id })
+  assert.match(extraRes.error, /9000/)
+
+  remoteTunnels.set('priv-mismatch.asse', {
+    tunnelId: 'priv-mismatch.asse',
+    ports: [{ portNumber: 8091, protocol: 'http' }],
+    accessControl: [],
+    portAccessControl: [{ type: 'Anonymous', scopes: ['connect'] }]
+  })
+  const privMismatchCfg = await manager.save({
+    label: 'Private Mismatch',
+    tunnelId: 'priv-mismatch.asse',
+    port: 8091,
+    accessMode: 'private'
+  })
+  const privMismatchRes = await manager.start({ id: privMismatchCfg.tunnel.id })
+  assert.match(privMismatchRes.error, /匿名访问/)
+
+  // 5. Remove stops child and deletes local config ONLY (never calls devtunnel delete)
+  cliCalls.length = 0
+  const removed = await manager.remove({ id: savedReuse.tunnel.id })
+  assert.equal(removed.ok, true)
+  assert.equal(
+    cliCalls.some((a) => a[0] === 'delete'),
+    false
+  )
+
+  await manager.stopAll()
+  assert.equal(manager.summary().running, 0)
+})
+
+test('custom tunnel watchdog auto-restarts on Unauthorized token refresh failure, detects login expiry, zombie host, backoff cap, and stopAll cleanup', async (t) => {
+  const { file } = makeTempStore(t)
+  assert.equal(
+    isHostTokenRefreshFailure(
+      'devtunnel: Error connecting host tunnel session: Not authorizedUnauthorized. Refreshed tunnel access token is not valid. Tunnel service response status code: Unauthorized'
+    ),
+    true
+  )
+  assert.equal(extractHostConnections({ hostConnections: 0 }), 0)
+  assert.equal(extractHostConnections({ hostConnectionsCount: 2 }), 2)
+  assert.equal(extractHostConnections({ status: { hostConnectionCount: 0 } }), 0)
+
+  let signedIn = true
+  let hostConnections = 1
+  const launchedChildren = []
+  const forceKilledPids = []
+
+  const manager = createCustomManager({
+    storePath: file,
+    backoffMs: [20, 40],
+    maxConsecutiveRestarts: 2,
+    livenessIntervalMs: 30,
+    zombieGraceMs: 0,
+    stableResetMs: 60000,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => new Set(['orca-primary']),
+    killPid: async (pid) => {
+      forceKilledPids.push(pid)
+    },
+    launch: (target) => {
+      const idx = launchedChildren.length
+      const child = makeFakeChild(9200 + idx)
+      launchedChildren.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 8088 at https://rec12345-8088.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${target}\r\n`)
+      })
+      return child
+    },
+    run: async (args) => {
+      if (args[0] === 'user') {
+        return signedIn ? 'Logged in as user@example.com using Microsoft.' : 'Not logged in.'
+      }
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'watchdog-svc.asse',
+            ports: [{ portNumber: 8088, protocol: 'http' }],
+            accessControl: [],
+            hostConnections
+          }
+        })
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow('watchdog-svc.asse', 8088)
+      }
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    }
+  })
+
+  const saved = await manager.save({
+    label: 'Watchdog Service',
+    tunnelId: 'watchdog-svc.asse',
+    port: 8088,
+    accessMode: 'private',
+    autoRestart: true
+  })
+  const id = saved.tunnel.id
+  const startRes = await manager.start({ id })
+  assert.equal(startRes.ok, true)
+  assert.equal(launchedChildren.length, 1)
+
+  // Case 1: Hung process emits Unauthorized token refresh error while CLI user is STILL signed in -> auto-kills & respawns
+  launchedChildren[0].stderr.emit(
+    'data',
+    'devtunnel: Error connecting host tunnel session: Not authorizedUnauthorized. Refreshed tunnel access token is not valid. Tunnel service response status code: Unauthorized\r\n'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 120))
+  assert.equal(launchedChildren[0].killCalls, 1)
+  assert.equal(launchedChildren.length, 2)
+  const afterRecovery = manager.status().tunnels[0]
+  assert.equal(afterRecovery.statusKind, 'running')
+  assert.equal(afterRecovery.restartCount, 1)
+  assert.ok(afterRecovery.lastRecoveryAt)
+  assert.match(afterRecovery.lastRecoveryReason, /Unauthorized/)
+
+  // Case 2: Periodic liveness check detects 2 consecutive hostConnections === 0 (zombie host) -> triggers restart #2
+  hostConnections = 0
+  await new Promise((resolve) => setTimeout(resolve, 150))
+  assert.equal(launchedChildren.length, 3)
+  assert.equal(manager.status().tunnels[0].restartCount, 2)
+
+  // Case 3: Third failure exceeds maxConsecutiveRestarts=2 -> pauses in error state instead of tight-looping
+  hostConnections = 1
+  launchedChildren[2].stderr.emit(
+    'data',
+    'Refreshed tunnel access token is not valid.\r\n'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(launchedChildren.length, 3)
+  assert.equal(manager.status().tunnels[0].statusKind, 'error')
+  assert.match(manager.status().tunnels[0].lastError, /连续自动重启 2 次/)
+
+  // Case 4: Manual restart resets retry counter; if CLI login expired -> marks login_required without respawning
+  const restarted = await manager.restart({ id })
+  assert.equal(restarted.ok, true)
+  assert.equal(launchedChildren.length, 4)
+  signedIn = false
+  launchedChildren[3].stderr.emit(
+    'data',
+    'Error connecting host tunnel session: Not authorizedUnauthorized. Refreshed tunnel access token is not valid.\r\n'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(launchedChildren.length, 4)
+  const expiredState = manager.status().tunnels[0]
+  assert.equal(expiredState.statusKind, 'login_required')
+  assert.equal(expiredState.login, true)
+
+  // Case 5: stopAllSync kills all active processes on worker teardown
+  signedIn = true
+  await manager.start({ id })
+  const liveChild = launchedChildren.at(-1)
+  manager.stopAllSync()
+  assert.equal(liveChild.killCalls, 1)
+  assert.equal(manager.summary().running, 0)
+  assert.deepEqual(forceKilledPids, [])
+})
+
+test('probeLocalHealth checks loopback HTTP status without following redirects and reports unreachable cleanly', async (t) => {
+  const server = http.createServer((req, res) => {
+    if (req.url === '/health') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' })
+      res.end('ok')
+      return
+    }
+    if (req.url === '/fail') {
+      res.writeHead(503)
+      res.end('down')
+      return
+    }
+    if (req.url === '/redirect') {
+      res.writeHead(302, { Location: 'http://example.invalid/ssrf' })
+      res.end()
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const { port } = server.address()
+  t.after(() => new Promise((resolve) => server.close(resolve)))
+
+  const ok = await probeLocalHealth(`http://127.0.0.1:${port}/health`, port)
+  assert.equal(ok.status, 'healthy')
+  assert.equal(ok.httpStatus, 200)
+
+  const fail = await probeLocalHealth(`http://127.0.0.1:${port}/fail`, port)
+  assert.equal(fail.status, 'unhealthy')
+  assert.equal(fail.httpStatus, 503)
+
+  // Must NOT follow 302 redirect to external host
+  const redir = await probeLocalHealth(`http://127.0.0.1:${port}/redirect`, port)
+  assert.equal(redir.status, 'healthy')
+  assert.equal(redir.httpStatus, 302)
+
+  // Close server -> reports unreachable cleanly
+  await new Promise((resolve) => server.close(resolve))
+  const down = await probeLocalHealth(`http://127.0.0.1:${port}/health`, port, { timeoutMs: 1000 })
+  assert.equal(down.status, 'unreachable')
+  assert.equal(down.httpStatus, null)
+})
+
+test('statusBarSummary summarizes primary and custom tunnel states cleanly', () => {
+  assert.equal(
+    statusBarSummary({ statusKind: 'stopped' }, { running: 0, reconnecting: 0, error: 0, loginRequired: 0 }).tone,
+    'neutral'
+  )
+  const primaryOnly = statusBarSummary(
+    { statusKind: 'running' },
+    { running: 0, reconnecting: 0, error: 0, loginRequired: 0 }
+  )
+  assert.equal(primaryOnly.tone, 'success')
+  assert.match(primaryOnly.text, /已开启/)
+
+  const both = statusBarSummary(
+    { statusKind: 'running' },
+    { running: 2, reconnecting: 0, error: 0, loginRequired: 0 }
+  )
+  assert.equal(both.tone, 'success')
+  assert.match(both.text, /3 运行中/)
+
+  const reconnecting = statusBarSummary(
+    { statusKind: 'running' },
+    { running: 0, reconnecting: 1, error: 0, loginRequired: 0 }
+  )
+  assert.equal(reconnecting.tone, 'warning')
+  assert.match(reconnecting.text, /重连中/)
+
+  const err = statusBarSummary(
+    { statusKind: 'stopped' },
+    { running: 0, reconnecting: 0, error: 1, loginRequired: 0 }
+  )
+  assert.equal(err.tone, 'danger')
+  assert.match(err.text, /异常/)
+})
+
+test('custom tunnel review fixes: error copy avoids mobile reset button, disabling autoRestart cancels reconnect timer, and stale health probes are discarded', async (t) => {
+  const { file } = makeTempStore(t)
+  let resolveSlowProbe = null
+  const children = []
+  const manager = createCustomManager({
+    storePath: file,
+    backoffMs: [120],
+    livenessIntervalMs: 0,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => new Set(['orca-primary']),
+    probeHealth: () =>
+      new Promise((resolve) => {
+        resolveSlowProbe = () => resolve({ status: 'healthy', httpStatus: 200, checkedAt: Date.now() })
+      }),
+    launch: (target) => {
+      const child = makeFakeChild(9300 + children.length)
+      children.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 8095 at https://fix12345-8095.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${target}\r\n`)
+      })
+      return child
+    },
+    run: async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show' && args[1].startsWith('anon-err')) {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'anon-err.asse',
+            ports: [{ portNumber: 8096, protocol: 'http' }],
+            accessControl: [{ type: 'Anonymous', scopes: ['connect'] }]
+          }
+        })
+      }
+      if (args[0] === 'show') {
+        return JSON.stringify({
+          tunnel: {
+            tunnelId: 'fix-svc.asse',
+            ports: [{ portNumber: 8095, protocol: 'http' }],
+            accessControl: [],
+            hostConnections: 1
+          }
+        })
+      }
+      if (args[0] === 'port' && args[1] === 'show') {
+        return privatePortShow('fix-svc.asse', 8095)
+      }
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    }
+  })
+
+  // 1. Custom tunnel ACL rejection must NOT tell the user to click mobile tab's "重置通道"
+  const badCfg = await manager.save({
+    label: 'Mismatch',
+    tunnelId: 'anon-err.asse',
+    port: 8096,
+    accessMode: 'private'
+  })
+  const badStart = await manager.start({ id: badCfg.tunnel.id })
+  assert.match(badStart.error, /匿名访问/)
+  assert.doesNotMatch(badStart.error, /重置通道/)
+
+  // 2. Stale health probe finishing after stop() must NOT write localHealth back onto a stopped tunnel
+  const cfg = await manager.save({
+    label: 'Fix Svc',
+    tunnelId: 'fix-svc.asse',
+    port: 8095,
+    accessMode: 'private',
+    healthUrl: 'http://127.0.0.1:8095/health',
+    autoRestart: true
+  })
+  const id = cfg.tunnel.id
+  await manager.start({ id })
+  assert.ok(resolveSlowProbe)
+  await manager.stop({ id })
+  resolveSlowProbe()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(manager.status().tunnels.find((x) => x.id === id).localHealth, null)
+
+  // 3. Disabling autoRestart while reconnecting cancels pending restart timer
+  await manager.start({ id })
+  const countBefore = children.length
+  children.at(-1).stderr.emit('data', 'Refreshed tunnel access token is not valid.\r\n')
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(manager.status().tunnels.find((x) => x.id === id).statusKind, 'reconnecting')
+  await manager.save({
+    id,
+    label: 'Fix Svc',
+    tunnelId: 'fix-svc.asse',
+    port: 8095,
+    accessMode: 'private',
+    healthUrl: 'http://127.0.0.1:8095/health',
+    autoRestart: false
+  })
+  assert.equal(manager.status().tunnels.find((x) => x.id === id).statusKind, 'stopped')
+  await new Promise((resolve) => setTimeout(resolve, 160))
+  assert.equal(children.length, countBefore)
 })
 
 

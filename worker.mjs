@@ -8,6 +8,7 @@ import { isAbsolute, join, delimiter } from 'node:path'
 import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
 import { boundedLine, diagnosticFields, redactSensitive } from './host-output.mjs'
+import { createCustomTunnelManager } from './custom-tunnels.mjs'
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
@@ -531,6 +532,23 @@ export function parseSignedInAccount(output) {
   }
   if (/^(?:logged|signed)\s+in\.?$/i.test(text)) {
     return { signedIn: true, account: null, provider: null }
+  }
+  return null
+}
+
+function resolveKnownTunnelId(info) {
+  if (typeof info?.tunnelId !== 'string') {
+    return null
+  }
+  const id = info.tunnelId.trim()
+  if (!id) {
+    return null
+  }
+  if (id.includes('.')) {
+    return id
+  }
+  if (typeof info?.clusterId === 'string' && info.clusterId.trim()) {
+    return `${id}.${info.clusterId.trim()}`
   }
   return null
 }
@@ -1161,22 +1179,6 @@ export function controller(
     }
     return { info, needsPortCreate: !!portCheck.needsPortCreate }
   }
-  function resolveKnownTunnelId(info) {
-    if (typeof info?.tunnelId !== 'string') {
-      return null
-    }
-    const id = info.tunnelId.trim()
-    if (!id) {
-      return null
-    }
-    if (id.includes('.')) {
-      return id
-    }
-    if (typeof info?.clusterId === 'string' && info.clusterId.trim()) {
-      return `${id}.${info.clusterId.trim()}`
-    }
-    return null
-  }
   async function mintConnectQr(session, target) {
     const host = session.host
     session.phase = '获取连接口令时'
@@ -1577,7 +1579,139 @@ export function controller(
   }
 }
 
+const customHelpers = {
+  parseCliJson,
+  parseSignedInAccount,
+  extractTunnelInfo,
+  resolveKnownTunnelId,
+  verifyStrictPrivateAcl,
+  verifyStrictPortShow,
+  verifySinglePort,
+  tunnelHost,
+  tunnelTarget,
+  diagnostic,
+  hostDiagnostic,
+  isTunnelNotFound,
+  exitReason
+}
+
+export function statusBarSummary(primaryStatus, customSummary) {
+  const pKind = primaryStatus?.statusKind ?? 'stopped'
+  const primaryRunning = pKind === 'running' ? 1 : 0
+  const customRunning = customSummary?.running ?? 0
+  const totalRunning = primaryRunning + customRunning
+  const hasError = pKind === 'error' || (customSummary?.error ?? 0) > 0
+  const needsLogin = pKind === 'auth_required' || (customSummary?.loginRequired ?? 0) > 0
+  const reconnecting = (customSummary?.reconnecting ?? 0) > 0
+
+  if (hasError) {
+    return {
+      id: 'tunnel',
+      text: 'Dev Tunnel · 异常',
+      tone: 'danger',
+      tooltip: '有通道处于异常状态，点击打开侧栏查看详情'
+    }
+  }
+  if (needsLogin) {
+    return {
+      id: 'tunnel',
+      text: 'Dev Tunnel · 需登录',
+      tone: 'warning',
+      tooltip: '微软账号登录已过期，点击打开侧栏重新登录'
+    }
+  }
+  if (reconnecting) {
+    return {
+      id: 'tunnel',
+      text: 'Dev Tunnel · 重连中',
+      tone: 'warning',
+      tooltip: '附加通道正在自动重连，点击查看进度'
+    }
+  }
+  if (totalRunning > 0) {
+    return {
+      id: 'tunnel',
+      text:
+        primaryRunning === 1 && customRunning === 0
+          ? 'Dev Tunnel · 已开启'
+          : `Dev Tunnel · ${totalRunning} 运行中`,
+      tone: 'success',
+      tooltip:
+        customRunning > 0
+          ? `手机连接${primaryRunning ? '运行中' : '未开启'}，附加通道 ${customRunning} 个运行中`
+          : '手机远程连接运行中，点击打开侧栏管理'
+    }
+  }
+  return {
+    id: 'tunnel',
+    text: 'Dev Tunnel',
+    tone: 'neutral',
+    tooltip: '打开「手机远程连接」侧栏管理连接与附加通道'
+  }
+}
+
+export function createCustomManager(opts = {}) {
+  return createCustomTunnelManager({
+    run: cli,
+    launch: (target) =>
+      spawn(executable('devtunnel.exe'), ['host', target], {
+        ...options,
+        stdio: ['ignore', 'pipe', 'pipe']
+      }),
+    killPid: forceKillPid,
+    helpers: customHelpers,
+    ...opts
+  })
+}
+
+let cachedOrcaPort = 6768
+async function detectOrcaPorts() {
+  const ports = new Set([6768, cachedOrcaPort])
+  try {
+    const offer = localOffer(await readLocal())
+    const num = Number(offer.port)
+    if (Number.isInteger(num) && num >= 1 && num <= 65535) {
+      cachedOrcaPort = num
+      ports.add(num)
+    }
+  } catch {
+    // Best-effort probe; 6768 and cachedOrcaPort remain blocked.
+  }
+  return ports
+}
+
 const tunnel = controller()
+let activeOrca = null
+let lastStatusBarKey = ''
+let statusBarTimer = null
+
+function syncStatusBar() {
+  if (!activeOrca?.host?.call) {
+    return
+  }
+  const payload = statusBarSummary(tunnel.status(), customTunnels.summary())
+  const key = JSON.stringify(payload)
+  if (key === lastStatusBarKey) {
+    return
+  }
+  lastStatusBarKey = key
+  void Promise.resolve(activeOrca.host.call('statusBar.update', payload)).catch(() => {
+    // Ignore on hosts without statusBar.update support.
+  })
+}
+
+const customTunnels = createCustomManager({
+  getOrcaPorts: detectOrcaPorts,
+  getPrimaryTunnelNames: () => {
+    const st = tunnel.status()
+    const names = new Set([st.defaultTunnelName])
+    if (st.namedTunnel) names.add(st.namedTunnel)
+    if (st.tunnelId) names.add(st.tunnelId)
+    return names
+  },
+  onChange: syncStatusBar
+})
+
 let processHooksRegistered = false
 function registerProcessCleanup() {
   if (processHooksRegistered) {
@@ -1585,8 +1719,15 @@ function registerProcessCleanup() {
   }
   processHooksRegistered = true
   const cleanup = () => {
+    clearInterval(statusBarTimer)
+    statusBarTimer = null
     try {
       tunnel.stop()
+    } catch {
+      // Best-effort cleanup on worker teardown.
+    }
+    try {
+      customTunnels.stopAllSync()
     } catch {
       // Best-effort cleanup on worker teardown.
     }
@@ -1605,11 +1746,45 @@ function registerProcessCleanup() {
 }
 
 export default function activate(orca) {
+  activeOrca = orca
   registerProcessCleanup()
   for (const [name, handler] of Object.entries(tunnel)) {
-    orca.panels.handle(name, handler)
+    orca.panels.handle(name, async (input, ctx) => {
+      try {
+        return await handler(input, ctx)
+      } finally {
+        syncStatusBar()
+      }
+    })
   }
+  const customHandlers = {
+    customStatus: () => customTunnels.status(),
+    customSave: (input) => customTunnels.save(input),
+    customRemove: (input) => customTunnels.remove(input),
+    customStart: (input) => customTunnels.start(input),
+    customStop: (input) => customTunnels.stop(input),
+    customRestart: (input) => customTunnels.restart(input),
+    customProbeHealth: (input) => customTunnels.probeHealth(input)
+  }
+  for (const [name, handler] of Object.entries(customHandlers)) {
+    orca.panels.handle(name, async (input, ctx) => {
+      try {
+        return await handler(input, ctx)
+      } finally {
+        syncStatusBar()
+      }
+    })
+  }
+  syncStatusBar()
+  clearInterval(statusBarTimer)
+  statusBarTimer = setInterval(syncStatusBar, 5000)
+  statusBarTimer.unref?.()
 }
-export function deactivate() {
+export async function deactivate() {
+  clearInterval(statusBarTimer)
+  statusBarTimer = null
+  activeOrca = null
+  lastStatusBarKey = ''
   tunnel.stop()
+  await customTunnels.stopAll()
 }

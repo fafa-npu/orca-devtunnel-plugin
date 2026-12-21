@@ -22,8 +22,8 @@
         --ring: var(--orca-ring, #171717);
         --font-sans: var(--orca-font-sans, system-ui, -apple-system, 'Segoe UI', sans-serif);
         --font-mono: var(--orca-font-mono, ui-monospace, Consolas, monospace);
-        --status-ok: #16a34a;
-        --status-warn: #d97706;
+        --status-ok: #15803d;
+        --status-warn: #b45309;
         --status-err: var(--destructive);
         --status-idle: var(--muted-fg);
       }
@@ -803,6 +803,372 @@
         background: var(--border);
       }
 
+      /* Top-level Segmented Navigation */
+      .tab-bar {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 9px;
+        background: var(--muted);
+      }
+
+      .tab-btn {
+        appearance: none;
+        border: 0;
+        height: 30px;
+        padding: 0 10px;
+        border-radius: 7px;
+        background: transparent;
+        color: var(--muted-fg);
+        font-family: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        white-space: nowrap;
+        cursor: pointer;
+        transition:
+          background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .tab-btn:hover {
+        color: var(--fg);
+      }
+
+      .tab-btn[aria-selected='true'] {
+        background: var(--card);
+        color: var(--fg);
+        box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+      }
+
+      .tab-btn:focus-visible,
+      .seg-opt:focus-visible,
+      .check-row input:focus-visible {
+        outline: 2px solid var(--ring);
+        outline-offset: 2px;
+      }
+
+      .tab-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        flex-shrink: 0;
+      }
+
+      .tab-dot[data-kind='running'] {
+        background: var(--status-ok);
+      }
+
+      .tab-dot[data-kind='starting'],
+      .tab-dot[data-kind='reconnecting'],
+      .tab-dot[data-kind='auth_required'],
+      .tab-dot[data-kind='login_required'] {
+        background: var(--status-warn);
+      }
+
+      .tab-dot[data-kind='error'] {
+        background: var(--status-err);
+      }
+
+      .tab-panel {
+        display: flex;
+        flex-direction: column;
+        gap: 18px;
+      }
+
+      /* Custom Tunnels View */
+      .custom-header {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 12px;
+      }
+
+      .custom-empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        text-align: center;
+        gap: 12px;
+        padding: 28px 16px 24px;
+        border-radius: 10px;
+        background: var(--muted);
+      }
+
+      .custom-empty-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--fg);
+      }
+
+      .custom-empty-desc {
+        margin: 0;
+        max-width: 34ch;
+        font-size: 13px;
+        line-height: 1.55;
+        color: var(--muted-fg);
+      }
+
+      .custom-list {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+
+      .custom-item {
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        padding: 13px 14px;
+        border-radius: 10px;
+        background: var(--muted);
+      }
+
+      .custom-item-top {
+        display: flex;
+        align-items: flex-start;
+        justify-content: space-between;
+        gap: 10px;
+        min-width: 0;
+      }
+
+      .custom-item-id {
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+        min-width: 0;
+      }
+
+      .custom-item-label {
+        font-size: 13px;
+        font-weight: 600;
+        line-height: 1.35;
+        color: var(--fg);
+      }
+
+      .custom-item-sub {
+        font-family: var(--font-mono);
+        font-size: 12px;
+        line-height: 1.35;
+        color: var(--muted-fg);
+      }
+
+      .custom-meta-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px 12px;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+
+      .access-private {
+        color: var(--status-ok);
+        font-weight: 500;
+      }
+
+      .access-anon {
+        color: var(--status-warn);
+        font-weight: 500;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+      }
+
+      .health-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        color: var(--muted-fg);
+      }
+
+      .health-ok {
+        color: var(--status-ok);
+      }
+
+      .health-warn {
+        color: var(--status-warn);
+      }
+
+      .health-err {
+        color: var(--destructive);
+      }
+
+      .custom-url-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        padding: 7px 10px;
+        border-radius: 8px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        min-width: 0;
+      }
+
+      .custom-url-row .mono {
+        user-select: all;
+      }
+
+      .custom-url-row .inline-btn {
+        background: var(--secondary);
+        border: 1px solid var(--border);
+      }
+
+      .custom-url-row .inline-btn:hover {
+        background: var(--accent);
+      }
+
+      .custom-item .btn-secondary {
+        background: var(--card);
+        border-color: var(--input-border);
+      }
+
+      .custom-item .btn-secondary:hover:not(:disabled) {
+        background: var(--accent);
+      }
+
+      .custom-note {
+        margin: 0;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--muted-fg);
+      }
+
+      .custom-note[data-tone='warn'] {
+        color: var(--status-warn);
+      }
+
+      .custom-note[data-tone='error'] {
+        color: var(--destructive);
+      }
+
+      .custom-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
+      }
+
+      .custom-actions .btn-ghost {
+        color: var(--fg);
+        opacity: 0.78;
+      }
+
+      .custom-actions .btn-ghost:hover:not(:disabled) {
+        opacity: 1;
+        color: var(--destructive);
+      }
+
+      .custom-actions .text-btn {
+        color: var(--fg);
+        opacity: 0.78;
+        padding: 4px 4px;
+      }
+
+      .custom-actions .text-btn:hover:not(:disabled) {
+        opacity: 1;
+      }
+
+      .custom-actions-right {
+        display: inline-flex;
+        align-items: center;
+        gap: 10px;
+      }
+
+      .custom-actions-spacer {
+        flex: 1;
+      }
+
+      /* Custom Tunnel Form */
+      .custom-form {
+        display: flex;
+        flex-direction: column;
+        gap: 13px;
+        padding-top: 2px;
+      }
+
+      .custom-form-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+      }
+
+      .custom-form-title {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        color: var(--fg);
+      }
+
+      .seg-control {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 4px;
+        padding: 3px;
+        border-radius: 8px;
+        background: var(--muted);
+      }
+
+      .seg-opt {
+        appearance: none;
+        border: 0;
+        height: 30px;
+        padding: 0 8px;
+        border-radius: 6px;
+        background: transparent;
+        color: var(--muted-fg);
+        font-family: inherit;
+        font-size: 12px;
+        font-weight: 500;
+        cursor: pointer;
+        transition:
+          background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+          color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+      }
+
+      .seg-opt[aria-checked='true'] {
+        background: var(--card);
+        color: var(--fg);
+        box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+      }
+
+      .seg-opt:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+
+      .check-row {
+        display: flex;
+        align-items: flex-start;
+        gap: 8px;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1.45;
+        color: var(--fg);
+      }
+
+      .check-row input {
+        margin-top: 3px;
+        accent-color: var(--primary);
+        flex-shrink: 0;
+      }
+
+      .form-actions {
+        display: grid;
+        grid-template-columns: 1fr auto;
+        gap: 8px;
+        padding-top: 2px;
+      }
+
       @media (prefers-reduced-motion: reduce) {
         *,
         *::before,
@@ -815,6 +1181,33 @@
   </head>
   <body>
     <main class="shell">
+      <nav class="tab-bar" role="tablist" aria-label="通道视图切换">
+        <button
+          id="tabMobile"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="true"
+          aria-controls="panelMobile"
+        >
+          <span id="tabMobileDot" class="tab-dot" hidden></span>
+          <span>手机连接</span>
+        </button>
+        <button
+          id="tabCustom"
+          type="button"
+          class="tab-btn"
+          role="tab"
+          aria-selected="false"
+          aria-controls="panelCustom"
+          tabindex="-1"
+        >
+          <span id="tabCustomDot" class="tab-dot" hidden></span>
+          <span id="tabCustomLabel">附加通道</span>
+        </button>
+      </nav>
+
+      <div id="panelMobile" class="tab-panel" role="tabpanel" aria-labelledby="tabMobile">
       <header class="header">
         <div class="header-meta">
           <h1 class="title">手机远程连接</h1>
@@ -1041,6 +1434,160 @@
             </p>
           </div>
         </details>
+      </div>
+      </div>
+
+      <div id="panelCustom" class="tab-panel" role="tabpanel" aria-labelledby="tabCustom" hidden>
+        <header class="custom-header">
+          <div class="header-meta">
+            <h1 class="title">附加通道</h1>
+            <div class="computer">管理本机其他 HTTP 服务的 Dev Tunnel</div>
+          </div>
+          <button id="addCustomBtn" type="button" class="btn btn-secondary btn-sm" hidden>
+            + 添加通道
+          </button>
+        </header>
+
+        <div id="customStoreBanner" class="banner" data-tone="warn" hidden>
+          <div id="customStoreText"></div>
+        </div>
+
+        <div id="customAlertBanner" class="banner" role="alert" hidden>
+          <div id="customAlertText"></div>
+          <button id="customLoginBtn" type="button" class="btn btn-primary btn-full" hidden>
+            在电脑上登录微软账号
+          </button>
+        </div>
+
+        <section id="customEmptyState" class="custom-empty" hidden>
+          <h2 class="custom-empty-title">还没有附加通道</h2>
+          <p class="custom-empty-desc">
+            可托管本机 Webhook、机器人回调等其他 HTTP 服务，支持本地健康检查与令牌失效自动恢复。
+          </p>
+          <button id="emptyAddCustomBtn" type="button" class="btn btn-primary">
+            + 添加通道
+          </button>
+        </section>
+
+        <form id="customFormSection" class="custom-form" aria-label="附加通道配置" novalidate hidden>
+          <div class="custom-form-head">
+            <h2 id="cfHeading" class="custom-form-title">添加附加通道</h2>
+            <button id="cfBackBtn" type="button" class="text-btn">返回</button>
+          </div>
+
+          <p id="cfLiveLockHint" class="helper-text" hidden>
+            通道运行中仅可修改显示名称、健康检查地址与自动重启；如需修改通道 ID、端口或权限请先停止。
+          </p>
+
+          <div class="field">
+            <label class="field-label" for="cfLabel">显示名称</label>
+            <input
+              id="cfLabel"
+              class="input"
+              placeholder="例如：Webhook 服务"
+              autocomplete="off"
+              maxlength="60"
+            />
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="cfTunnelId">通道名称或 ID</label>
+            <input
+              id="cfTunnelId"
+              class="input"
+              placeholder="例如：my-service-tunnel 或 my-service.asse"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="94"
+            />
+            <p class="helper-text">
+              填写已有通道 ID 可直接复用，填写新名称（不带区域后缀）将自动创建。
+            </p>
+            <div id="cfTunnelValidation" class="validation" hidden>
+              <span id="cfTunnelHint"></span>
+              <button id="cfTunnelSuggestBtn" type="button" class="suggest-btn" hidden></button>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="cfPort">本地端口（1024 至 65535）</label>
+            <input
+              id="cfPort"
+              class="input tabular"
+              type="number"
+              min="1024"
+              max="65535"
+              inputmode="numeric"
+              placeholder="例如：8080"
+            />
+          </div>
+
+          <div class="field">
+            <span class="field-label">访问权限</span>
+            <div class="seg-control" role="radiogroup" aria-label="访问权限">
+              <button
+                id="cfAccessPrivate"
+                type="button"
+                class="seg-opt"
+                role="radio"
+                aria-checked="true"
+              >
+                仅本人（推荐）
+              </button>
+              <button
+                id="cfAccessAnon"
+                type="button"
+                class="seg-opt"
+                role="radio"
+                aria-checked="false"
+              >
+                允许匿名访问
+              </button>
+            </div>
+            <p id="cfPrivateHint" class="helper-text">
+              仅限本人的微软账号访问。若用于第三方 Webhook 或机器人回调，请切换为「允许匿名访问」。
+            </p>
+            <div id="cfAnonWarning" class="confirm-box" hidden>
+              <p class="helper-text warn-text">
+                公开匿名模式仅建议用于 Webhook 或机器人回调。任何获得网址的人都可直接访问此端口，严禁绑定 Orca 服务端口（6768）。
+              </p>
+            </div>
+          </div>
+
+          <div class="field">
+            <label class="field-label" for="cfHealthUrl">本地健康检查地址（可选）</label>
+            <input
+              id="cfHealthUrl"
+              class="input"
+              placeholder="例如：http://127.0.0.1:8080/health"
+              autocomplete="off"
+              spellcheck="false"
+              maxlength="512"
+            />
+            <p class="helper-text">
+              仅允许 http://127.0.0.1 或 http://localhost 且端口与上方一致，用于区分通道异常与本地服务未响应。
+            </p>
+          </div>
+
+          <div class="field">
+            <label class="check-row" for="cfAutoRestart">
+              <input id="cfAutoRestart" type="checkbox" checked />
+              <span>断线或令牌刷新失效时自动重启</span>
+            </label>
+            <p class="helper-text">
+              检测到 Unauthorized 令牌失效或连接假死时自动恢复（仅当电脑仍已登录微软账号，带退避上限）。
+            </p>
+          </div>
+
+          <p id="cfError" class="feedback-err" role="alert" hidden></p>
+
+          <div class="form-actions">
+            <button id="cfSaveBtn" type="submit" class="btn btn-primary">保存配置</button>
+            <button id="cfCancelBtn" type="button" class="btn btn-secondary">取消</button>
+          </div>
+        </form>
+
+        <section id="customList" class="custom-list" aria-label="已配置的附加通道" hidden></section>
       </div>
     </main>
 
@@ -1343,14 +1890,12 @@
           } catch {}
           document.body.removeChild(area)
         }
-        if (copied) {
-          button.textContent = doneLabel
-          clearTimeout(Number(button.dataset.timer || 0))
-          const t = setTimeout(() => {
-            button.textContent = button.dataset.label || original
-          }, 2000)
-          button.dataset.timer = String(t)
-        }
+        button.textContent = copied ? doneLabel : '复制失败'
+        clearTimeout(Number(button.dataset.timer || 0))
+        const t = setTimeout(() => {
+          button.textContent = button.dataset.label || original
+        }, 2000)
+        button.dataset.timer = String(t)
       }
 
       function drawQr(canvas, size, bits, targetCss) {
@@ -1614,6 +2159,13 @@
         const effectiveKind = busy && statusKind === 'stopped' ? 'starting' : statusKind
         el('statusDot').dataset.kind = effectiveKind
         el('statusLabel').textContent = statusLabels[effectiveKind] || '未开启'
+        const mobileDot = el('tabMobileDot')
+        if (effectiveKind === 'stopped') {
+          mobileDot.hidden = true
+        } else {
+          mobileDot.hidden = false
+          mobileDot.dataset.kind = effectiveKind
+        }
 
         const alertBanner = el('alertBanner')
         const showStatusAlert = statusKind === 'auth_required' || statusKind === 'error'
@@ -1715,12 +2267,22 @@
         const ticket = ++poll
         refreshing = true
         try {
-          const result = await orca.plugin.request('status', {}, { timeoutMs: 8000 })
+          const [primarySettled, customSettled] = await Promise.allSettled([
+            orca.plugin.request('status', {}, { timeoutMs: 8000 }),
+            orca.plugin.request('customStatus', {}, { timeoutMs: 8000 })
+          ])
           if (ticket !== poll) return
-          render(result)
-          return result
-        } catch {
-          if (ticket !== poll) return
+          if (customSettled.status === 'fulfilled' && customSettled.value) {
+            customFetchError = ''
+            renderCustom(customSettled.value)
+          } else {
+            customFetchError = '暂时无法读取附加通道状态，请稍候或重新打开侧栏。'
+            renderCustom(lastCustomStatus || { tunnels: [], summary: { total: 0, running: 0, starting: 0, reconnecting: 0, error: 0, loginRequired: 0 }, storeWarning: null })
+          }
+          if (primarySettled.status === 'fulfilled' && primarySettled.value) {
+            render(primarySettled.value)
+            return primarySettled.value
+          }
           clearQr()
           sessionId = null
           el('statusDot').dataset.kind = 'error'
@@ -1735,7 +2297,15 @@
       }
 
       function pollDelayMs() {
-        return busy || lastStatus?.busy || lastStatus?.statusKind === 'starting' ? 1500 : 3000
+        const cs = lastCustomStatus?.summary
+        const customActive =
+          busyCustomIds.size > 0 ||
+          customLoginBusy ||
+          customFormBusy ||
+          (cs && (cs.starting > 0 || cs.reconnecting > 0))
+        return busy || lastStatus?.busy || lastStatus?.statusKind === 'starting' || customActive
+          ? 1500
+          : 3000
       }
 
       function schedulePoll() {
@@ -1882,8 +2452,20 @@
       }
 
       document.addEventListener('keydown', (event) => {
-        if (event.key === 'Escape' && !el('qrModal').hidden) {
+        if (event.key !== 'Escape') return
+        if (!el('qrModal').hidden) {
           closeQrModal()
+          return
+        }
+        if (activeTab === 'custom') {
+          if (customFormOpen && !customFormBusy) {
+            closeCustomForm()
+            return
+          }
+          if (pendingRemoveIds.size > 0 && removingCustomIds.size === 0) {
+            pendingRemoveIds.clear()
+            if (lastCustomStatus) renderCustom(lastCustomStatus)
+          }
         }
       })
 
@@ -2112,6 +2694,787 @@
         el('resetFeedback').hidden = true
         validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
+      }
+
+      // --- Custom Tunnels UI & Tab Navigation ---
+      const customTunnelIdRe = /^[a-z0-9][a-z0-9-]{1,58}[a-z0-9](?:\.[a-z0-9]{1,32})?$/
+      const customStatusLabels = {
+        stopped: '已停止',
+        starting: '启动中…',
+        running: '运行中',
+        reconnecting: '重连中',
+        login_required: '需登录',
+        error: '异常'
+      }
+
+      let activeTab = 'mobile'
+      let lastCustomStatus = null
+      let lastCustomRenderKey = ''
+      let customFetchError = ''
+      let customInlineError = ''
+      let customInlineTone = 'error'
+      let customNeedsLogin = false
+      let customLoginBusy = false
+      let customFormOpen = false
+      let customFormBusy = false
+      let formGeneration = 0
+      let customEditId = null
+      let customEditLive = false
+      let customAccessMode = 'private'
+      let loginRetryTunnelId = null
+      const busyCustomIds = new Set()
+      const removingCustomIds = new Set()
+      const pendingRemoveIds = new Set()
+
+      function switchTab(next) {
+        activeTab = next === 'custom' ? 'custom' : 'mobile'
+        const isMobile = activeTab === 'mobile'
+        el('tabMobile').setAttribute('aria-selected', String(isMobile))
+        el('tabMobile').tabIndex = isMobile ? 0 : -1
+        el('tabCustom').setAttribute('aria-selected', String(!isMobile))
+        el('tabCustom').tabIndex = isMobile ? -1 : 0
+        el('panelMobile').hidden = !isMobile
+        el('panelCustom').hidden = isMobile
+        if (isMobile) {
+          scheduleFitQr()
+        }
+      }
+
+      el('tabMobile').onclick = () => switchTab('mobile')
+      el('tabCustom').onclick = () => switchTab('custom')
+      for (const tabBtn of [el('tabMobile'), el('tabCustom')]) {
+        tabBtn.addEventListener('keydown', (event) => {
+          if (event.key === 'ArrowRight' || event.key === 'ArrowLeft') {
+            event.preventDefault()
+            const target = activeTab === 'mobile' ? 'custom' : 'mobile'
+            switchTab(target)
+            el(target === 'mobile' ? 'tabMobile' : 'tabCustom').focus()
+          }
+        })
+      }
+
+      function slugifyCustomTunnelId(raw) {
+        const parts = String(raw || '')
+          .trim()
+          .toLowerCase()
+          .split('.')
+        const base = (parts[0] || '')
+          .replace(/[^a-z0-9-]+/g, '-')
+          .replace(/-+/g, '-')
+          .replace(/^-|-$/g, '')
+          .slice(0, 60)
+          .replace(/-+$/, '')
+        const cluster =
+          parts.length > 1
+            ? parts
+                .slice(1)
+                .join('')
+                .replace(/[^a-z0-9]/g, '')
+                .slice(0, 32)
+            : ''
+        const candidate = cluster ? `${base}.${cluster}` : base
+        return customTunnelIdRe.test(candidate) ? candidate : ''
+      }
+
+      function setFormAccessMode(mode) {
+        customAccessMode = mode === 'anonymous' ? 'anonymous' : 'private'
+        const isAnon = customAccessMode === 'anonymous'
+        el('cfAccessPrivate').setAttribute('aria-checked', String(!isAnon))
+        el('cfAccessAnon').setAttribute('aria-checked', String(isAnon))
+        el('cfPrivateHint').hidden = isAnon
+        el('cfAnonWarning').hidden = !isAnon
+      }
+
+      function clearFormFieldInvalids() {
+        for (const id of ['cfLabel', 'cfTunnelId', 'cfPort', 'cfHealthUrl']) {
+          el(id).removeAttribute('aria-invalid')
+        }
+      }
+
+      function showFormError(message, fieldId = null) {
+        const errEl = el('cfError')
+        errEl.textContent = message
+        errEl.hidden = false
+        if (fieldId) {
+          const field = el(fieldId)
+          field.setAttribute('aria-invalid', 'true')
+          field.focus()
+        }
+        errEl.scrollIntoView({ block: 'nearest' })
+      }
+
+      function setFormLocked(locked) {
+        el('cfLabel').disabled = locked
+        el('cfTunnelId').disabled = locked || customEditLive
+        el('cfPort').disabled = locked || customEditLive
+        el('cfAccessPrivate').disabled = locked || customEditLive
+        el('cfAccessAnon').disabled = locked || customEditLive
+        el('cfHealthUrl').disabled = locked
+        el('cfAutoRestart').disabled = locked
+        el('cfSaveBtn').disabled = locked
+        el('cfSaveBtn').textContent = locked ? '保存中…' : '保存配置'
+        el('cfCancelBtn').disabled = locked
+        el('cfBackBtn').disabled = locked
+      }
+
+      function validateCustomTunnelIdInput() {
+        const input = el('cfTunnelId')
+        const raw = input.value.trim()
+        const box = el('cfTunnelValidation')
+        const hint = el('cfTunnelHint')
+        const suggestBtn = el('cfTunnelSuggestBtn')
+        if (!raw || customTunnelIdRe.test(raw)) {
+          input.removeAttribute('aria-invalid')
+          box.hidden = true
+          suggestBtn.hidden = true
+          return true
+        }
+        input.setAttribute('aria-invalid', 'true')
+        const suggestion = slugifyCustomTunnelId(raw)
+        hint.textContent = suggestion
+          ? '仅支持小写字母、数字、连字符和可选区域后缀'
+          : '通道名称须为 3 至 60 位小写字母、数字或连字符，不能以连字符开头或结尾'
+        if (suggestion && suggestion !== raw) {
+          suggestBtn.textContent = `改为 ${suggestion}`
+          suggestBtn.dataset.value = suggestion
+          suggestBtn.hidden = false
+        } else {
+          suggestBtn.hidden = true
+        }
+        box.hidden = false
+        return false
+      }
+
+      function openCustomForm(item = null) {
+        if (customFormBusy) return
+        formGeneration++
+        customFormOpen = true
+        customEditId = item ? item.id : null
+        customEditLive = Boolean(
+          item &&
+            (item.statusKind === 'running' ||
+              item.statusKind === 'starting' ||
+              item.statusKind === 'reconnecting')
+        )
+        clearFormFieldInvalids()
+        el('cfHeading').textContent = item ? '编辑附加通道' : '添加附加通道'
+        el('cfLabel').value = item ? item.label : ''
+        el('cfTunnelId').value = item ? item.tunnelId : ''
+        el('cfPort').value = item ? String(item.port) : ''
+        el('cfHealthUrl').value = item && item.healthUrl ? item.healthUrl : ''
+        el('cfAutoRestart').checked = item ? item.autoRestart !== false : true
+        setFormAccessMode(item ? item.accessMode : 'private')
+
+        el('cfLiveLockHint').hidden = !customEditLive
+        setFormLocked(false)
+        el('cfError').hidden = true
+        el('cfError').textContent = ''
+        validateCustomTunnelIdInput()
+
+        updateCustomViewVisibility()
+        el('cfLabel').focus()
+      }
+
+      function closeCustomForm() {
+        if (customFormBusy) return
+        formGeneration++
+        customFormOpen = false
+        customEditId = null
+        customEditLive = false
+        clearFormFieldInvalids()
+        el('cfError').hidden = true
+        el('cfError').textContent = ''
+        updateCustomViewVisibility()
+      }
+
+      function updateCustomViewVisibility() {
+        const list = Array.isArray(lastCustomStatus?.tunnels) ? lastCustomStatus.tunnels : []
+        const hasItems = list.length > 0
+        el('customFormSection').hidden = !customFormOpen
+        el('customEmptyState').hidden = customFormOpen || hasItems || Boolean(customFetchError)
+        el('customList').hidden = customFormOpen || !hasItems
+        el('addCustomBtn').hidden = customFormOpen || !hasItems
+      }
+
+      function formatLocalHealth(health) {
+        if (!health) {
+          return { text: '本地服务待检测', cls: '' }
+        }
+        if (health.status === 'healthy') {
+          return {
+            text: health.httpStatus ? `本地服务正常 (${health.httpStatus})` : '本地服务正常',
+            cls: 'health-ok'
+          }
+        }
+        if (health.status === 'unhealthy') {
+          return {
+            text: health.httpStatus ? `本地服务异常 (HTTP ${health.httpStatus})` : '本地服务异常',
+            cls: 'health-warn'
+          }
+        }
+        return { text: '本地服务未响应', cls: 'health-err' }
+      }
+
+      async function runCustomAction(actionName, input, tunnelId) {
+        if (!tunnelId || customLoginBusy) return
+        const isStop = actionName === 'customStop'
+        if (!isStop && busyCustomIds.has(tunnelId)) return
+        busyCustomIds.add(tunnelId)
+        if (actionName === 'customRemove') removingCustomIds.add(tunnelId)
+        if (isStop || actionName === 'customRemove') {
+          if (loginRetryTunnelId === tunnelId) loginRetryTunnelId = null
+        }
+        customInlineError = ''
+        customInlineTone = 'error'
+        customNeedsLogin = false
+        if (lastCustomStatus) renderCustom(lastCustomStatus)
+        schedulePoll()
+        try {
+          const result = await orca.plugin.request(actionName, input, { timeoutMs: 110000 })
+          if (result?.error) {
+            customInlineError = result.error
+            customInlineTone = result.login ? 'warn' : 'error'
+            customNeedsLogin = Boolean(result.login)
+            if (result.login && (actionName === 'customStart' || actionName === 'customRestart')) {
+              loginRetryTunnelId = tunnelId
+            }
+          } else {
+            if (loginRetryTunnelId === tunnelId) loginRetryTunnelId = null
+            if (actionName === 'customRemove') {
+              pendingRemoveIds.delete(tunnelId)
+            }
+          }
+        } catch {
+          customInlineError = '操作请求失败，请检查通道状态后重试。'
+          customInlineTone = 'error'
+        } finally {
+          busyCustomIds.delete(tunnelId)
+          removingCustomIds.delete(tunnelId)
+          await refresh()
+          schedulePoll()
+        }
+      }
+
+      async function runCustomLogin() {
+        if (busy || customLoginBusy || customFormBusy) return
+        customLoginBusy = true
+        customInlineError = ''
+        if (lastCustomStatus) renderCustom(lastCustomStatus)
+        try {
+          const res = await orca.plugin.request('login', {}, { timeoutMs: 110000 })
+          if (res?.error) {
+            customInlineError = res.error
+            customInlineTone = 'warn'
+            customNeedsLogin = true
+            return
+          }
+          if (res?.signedIn) {
+            customNeedsLogin = false
+            const retryId = loginRetryTunnelId
+            loginRetryTunnelId = null
+            await refresh()
+            const target = lastCustomStatus?.tunnels?.find((t) => t.id === retryId)
+            if (target && target.statusKind === 'login_required') {
+              const retry = await orca.plugin.request(
+                'customStart',
+                { id: retryId, primaryTunnelName: effectiveTunnelName() },
+                { timeoutMs: 110000 }
+              )
+              if (retry?.error) {
+                customInlineError = retry.error
+                customInlineTone = retry.login ? 'warn' : 'error'
+                customNeedsLogin = Boolean(retry.login)
+              }
+            } else {
+              customInlineError = '微软账号已登录，请点击需要启动的通道。'
+              customInlineTone = 'warn'
+            }
+          }
+        } catch {
+          customInlineError = '登录请求失败，请稍后重试。'
+          customInlineTone = 'error'
+        } finally {
+          customLoginBusy = false
+          await refresh()
+          schedulePoll()
+        }
+      }
+
+      function buildCustomItemNode(item) {
+        const card = document.createElement('article')
+        card.className = 'custom-item'
+
+        const top = document.createElement('div')
+        top.className = 'custom-item-top'
+
+        const identity = document.createElement('div')
+        identity.className = 'custom-item-id'
+
+        const labelEl = document.createElement('div')
+        labelEl.className = 'custom-item-label truncate'
+        labelEl.textContent = item.label
+        labelEl.title = item.label
+
+        const subEl = document.createElement('div')
+        subEl.className = 'custom-item-sub truncate tabular'
+        const displayId = item.resolvedTunnelId || item.tunnelId
+        subEl.textContent = `${displayId} · :${item.port}`
+        subEl.title = `${displayId} (127.0.0.1:${item.port})`
+
+        identity.appendChild(labelEl)
+        identity.appendChild(subEl)
+
+        const statusWrap = document.createElement('div')
+        statusWrap.className = 'status-indicator'
+        const dot = document.createElement('span')
+        dot.className = 'status-dot'
+        dot.dataset.kind =
+          item.statusKind === 'reconnecting' || item.statusKind === 'login_required'
+            ? 'starting'
+            : item.statusKind
+        const statusText = document.createElement('span')
+        statusText.textContent = customStatusLabels[item.statusKind] || item.state || '已停止'
+        statusWrap.appendChild(dot)
+        statusWrap.appendChild(statusText)
+
+        top.appendChild(identity)
+        top.appendChild(statusWrap)
+        card.appendChild(top)
+
+        const metaRow = document.createElement('div')
+        metaRow.className = 'custom-meta-row'
+
+        const accessSpan = document.createElement('span')
+        if (item.accessMode === 'anonymous') {
+          accessSpan.className = 'access-anon'
+          accessSpan.textContent = '公开匿名'
+        } else {
+          accessSpan.className = 'access-private'
+          accessSpan.textContent = '仅本人'
+        }
+        metaRow.appendChild(accessSpan)
+
+        const isItemBusy = busyCustomIds.has(item.id) || Boolean(item.busy) || customLoginBusy
+        const isRemoving = removingCustomIds.has(item.id)
+
+        if (item.healthUrl) {
+          const healthGroup = document.createElement('span')
+          healthGroup.className = 'health-group'
+          const hInfo = formatLocalHealth(item.localHealth)
+          const hSpan = document.createElement('span')
+          if (hInfo.cls) hSpan.className = hInfo.cls
+          hSpan.textContent = hInfo.text
+          healthGroup.appendChild(hSpan)
+
+          if (item.statusKind === 'running') {
+            const probeBtn = document.createElement('button')
+            probeBtn.type = 'button'
+            probeBtn.className = 'text-btn'
+            probeBtn.style.fontSize = '12px'
+            probeBtn.textContent = '刷新检测'
+            probeBtn.disabled = isItemBusy
+            probeBtn.onclick = () => runCustomAction('customProbeHealth', { id: item.id }, item.id)
+            healthGroup.appendChild(probeBtn)
+          }
+          metaRow.appendChild(healthGroup)
+        } else if (item.statusKind === 'running') {
+          const noHealthSpan = document.createElement('span')
+          noHealthSpan.style.color = 'var(--muted-fg)'
+          noHealthSpan.textContent = '未配置本地健康检查'
+          metaRow.appendChild(noHealthSpan)
+        }
+
+        if (!item.autoRestart) {
+          const manualSpan = document.createElement('span')
+          manualSpan.style.color = 'var(--muted-fg)'
+          manualSpan.textContent = '手动重启'
+          metaRow.appendChild(manualSpan)
+        }
+
+        card.appendChild(metaRow)
+
+        if (item.tunnelUrl && item.statusKind === 'running') {
+          const urlRow = document.createElement('div')
+          urlRow.className = 'custom-url-row'
+          const codeEl = document.createElement('code')
+          codeEl.className = 'mono truncate'
+          codeEl.textContent = item.tunnelUrl
+          codeEl.title = item.tunnelUrl
+          const copyBtn = document.createElement('button')
+          copyBtn.type = 'button'
+          copyBtn.className = 'inline-btn'
+          copyBtn.textContent = '复制地址'
+          copyBtn.onclick = () => copyText(item.tunnelUrl, copyBtn, '已复制')
+          urlRow.appendChild(codeEl)
+          urlRow.appendChild(copyBtn)
+          card.appendChild(urlRow)
+        }
+
+        if (item.lastError) {
+          const errP = document.createElement('p')
+          errP.className = 'custom-note'
+          errP.dataset.tone = item.statusKind === 'login_required' ? 'warn' : 'error'
+          errP.textContent = item.lastError
+          card.appendChild(errP)
+        } else if (item.statusKind === 'reconnecting') {
+          const recP = document.createElement('p')
+          recP.className = 'custom-note'
+          recP.dataset.tone = 'warn'
+          recP.textContent = item.state
+          card.appendChild(recP)
+        } else if (item.lastRecoveryAt && item.lastRecoveryReason) {
+          const infoP = document.createElement('p')
+          infoP.className = 'custom-note tabular'
+          infoP.textContent = `上次自动恢复：${formatClockTarget(item.lastRecoveryAt)}（${item.lastRecoveryReason}）`
+          card.appendChild(infoP)
+        }
+
+        const isLive =
+          item.statusKind === 'running' ||
+          item.statusKind === 'starting' ||
+          item.statusKind === 'reconnecting'
+
+        const actions = document.createElement('div')
+        actions.className = 'custom-actions'
+
+        if (isLive) {
+          const restartBtn = document.createElement('button')
+          restartBtn.type = 'button'
+          restartBtn.className = 'btn btn-secondary btn-sm'
+          restartBtn.textContent = '重启'
+          restartBtn.disabled = isItemBusy
+          restartBtn.onclick = () =>
+            runCustomAction(
+              'customRestart',
+              { id: item.id, primaryTunnelName: effectiveTunnelName() },
+              item.id
+            )
+
+          const stopBtn = document.createElement('button')
+          stopBtn.type = 'button'
+          stopBtn.className = 'btn btn-ghost btn-sm'
+          stopBtn.textContent = item.statusKind === 'starting' ? '取消启动' : '停止'
+          stopBtn.disabled = isRemoving || customLoginBusy
+          stopBtn.onclick = () => runCustomAction('customStop', { id: item.id }, item.id)
+
+          actions.appendChild(restartBtn)
+          actions.appendChild(stopBtn)
+        } else {
+          const startBtn = document.createElement('button')
+          startBtn.type = 'button'
+          startBtn.className = 'btn btn-primary btn-sm'
+          startBtn.textContent = isItemBusy ? '启动中…' : '启动'
+          startBtn.disabled = isItemBusy
+          startBtn.onclick = () =>
+            runCustomAction(
+              'customStart',
+              { id: item.id, primaryTunnelName: effectiveTunnelName() },
+              item.id
+            )
+          actions.appendChild(startBtn)
+        }
+
+        const spacer = document.createElement('span')
+        spacer.className = 'custom-actions-spacer'
+        actions.appendChild(spacer)
+
+        const rightActions = document.createElement('div')
+        rightActions.className = 'custom-actions-right'
+
+        const editBtn = document.createElement('button')
+        editBtn.type = 'button'
+        editBtn.className = 'text-btn'
+        editBtn.textContent = '编辑'
+        editBtn.disabled = isItemBusy
+        editBtn.onclick = () => openCustomForm(item)
+
+        const removeBtn = document.createElement('button')
+        removeBtn.type = 'button'
+        removeBtn.className = 'text-btn'
+        removeBtn.textContent = '移除'
+        removeBtn.disabled = isItemBusy
+        removeBtn.onclick = () => {
+          pendingRemoveIds.add(item.id)
+          if (lastCustomStatus) renderCustom(lastCustomStatus)
+        }
+
+        rightActions.appendChild(editBtn)
+        rightActions.appendChild(removeBtn)
+        actions.appendChild(rightActions)
+        card.appendChild(actions)
+
+        if (pendingRemoveIds.has(item.id)) {
+          const box = document.createElement('div')
+          box.className = 'confirm-box'
+          box.dataset.tone = 'danger'
+
+          const txt = document.createElement('p')
+          txt.className = 'helper-text warn-text'
+          txt.textContent =
+            item.accessMode === 'anonymous'
+              ? `确认从列表移除「${item.label}」？若正在运行将先停止转发，但不会删除微软 Dev Tunnel 远程通道，该远程通道的匿名访问规则也会保留。`
+              : `确认从列表移除「${item.label}」？若正在运行将先停止转发，但不会删除微软 Dev Tunnel 远程通道。`
+
+          const btns = document.createElement('div')
+          btns.className = 'confirm-actions'
+
+          const cancelBtn = document.createElement('button')
+          cancelBtn.type = 'button'
+          cancelBtn.className = 'btn btn-secondary btn-sm'
+          cancelBtn.textContent = '取消'
+          cancelBtn.disabled = isRemoving
+          cancelBtn.onclick = () => {
+            if (removingCustomIds.has(item.id)) return
+            pendingRemoveIds.delete(item.id)
+            if (lastCustomStatus) renderCustom(lastCustomStatus)
+          }
+
+          const confirmBtn = document.createElement('button')
+          confirmBtn.type = 'button'
+          confirmBtn.className = 'btn btn-danger btn-sm'
+          confirmBtn.textContent = isRemoving ? '移除中…' : '确认移除'
+          confirmBtn.disabled = isRemoving || customLoginBusy
+          confirmBtn.onclick = () => runCustomAction('customRemove', { id: item.id }, item.id)
+
+          btns.appendChild(cancelBtn)
+          btns.appendChild(confirmBtn)
+          box.appendChild(txt)
+          box.appendChild(btns)
+          card.appendChild(box)
+        }
+
+        return card
+      }
+
+      function renderCustom(data) {
+        lastCustomStatus = data
+        const tunnels = Array.isArray(data?.tunnels) ? data.tunnels : []
+        const sum = data?.summary || {
+          total: tunnels.length,
+          running: 0,
+          starting: 0,
+          reconnecting: 0,
+          error: 0,
+          loginRequired: 0
+        }
+
+        el('tabCustomLabel').textContent = sum.total > 0 ? `附加通道 (${sum.total})` : '附加通道'
+        const customDot = el('tabCustomDot')
+        if (customFetchError || sum.error > 0) {
+          customDot.hidden = false
+          customDot.dataset.kind = 'error'
+        } else if (sum.loginRequired > 0) {
+          customDot.hidden = false
+          customDot.dataset.kind = 'login_required'
+        } else if (sum.reconnecting > 0) {
+          customDot.hidden = false
+          customDot.dataset.kind = 'reconnecting'
+        } else if (sum.starting > 0) {
+          customDot.hidden = false
+          customDot.dataset.kind = 'starting'
+        } else if (sum.running > 0) {
+          customDot.hidden = false
+          customDot.dataset.kind = 'running'
+        } else {
+          customDot.hidden = true
+        }
+
+        const storeBanner = el('customStoreBanner')
+        if (data?.storeWarning) {
+          el('customStoreText').textContent = data.storeWarning
+          storeBanner.hidden = false
+        } else {
+          storeBanner.hidden = true
+        }
+
+        const anyLoginRequired = sum.loginRequired > 0 || customNeedsLogin
+        const alertBanner = el('customAlertBanner')
+        const alertMsg =
+          customFetchError ||
+          customInlineError ||
+          (sum.loginRequired > 0
+            ? '微软账号登录已过期，请重新登录后再启动附加通道。'
+            : '')
+        if (alertMsg) {
+          el('customAlertText').textContent = alertMsg
+          alertBanner.dataset.tone = customFetchError
+            ? 'error'
+            : anyLoginRequired
+              ? 'warn'
+              : customInlineTone
+          alertBanner.hidden = false
+          el('customLoginBtn').hidden = !anyLoginRequired || customLoginBusy || Boolean(customFetchError)
+        } else {
+          alertBanner.hidden = true
+          el('customLoginBtn').hidden = true
+        }
+
+        updateCustomViewVisibility()
+
+        const activeIds = new Set(tunnels.map((t) => t.id))
+        for (const id of [...pendingRemoveIds]) {
+          if (!activeIds.has(id)) pendingRemoveIds.delete(id)
+        }
+
+        const key = JSON.stringify({
+          tunnels,
+          busy: [...busyCustomIds].sort(),
+          removing: [...removingCustomIds].sort(),
+          loginBusy: customLoginBusy,
+          pendingRemove: [...pendingRemoveIds].sort()
+        })
+        if (key === lastCustomRenderKey) return
+        lastCustomRenderKey = key
+
+        const container = el('customList')
+        while (container.firstChild) {
+          container.removeChild(container.firstChild)
+        }
+        for (const item of tunnels) {
+          container.appendChild(buildCustomItemNode(item))
+        }
+      }
+
+      async function submitCustomForm(event) {
+        event?.preventDefault?.()
+        if (customFormBusy) return
+        clearFormFieldInvalids()
+        el('cfError').hidden = true
+        el('cfError').textContent = ''
+
+        const label = el('cfLabel').value.trim()
+        const tunnelId = el('cfTunnelId').value.trim()
+        const portRaw = el('cfPort').value.trim()
+        const healthUrl = el('cfHealthUrl').value.trim()
+        const autoRestart = el('cfAutoRestart').checked
+
+        if (!label) {
+          showFormError('请填写显示名称。', 'cfLabel')
+          return
+        }
+        if (!validateCustomTunnelIdInput() || !tunnelId) {
+          showFormError('请填写有效的通道名称或 ID。', 'cfTunnelId')
+          return
+        }
+        const port = Number(portRaw)
+        if (!/^[1-9]\d{0,4}$/.test(portRaw) || !Number.isInteger(port) || port < 1024 || port > 65535) {
+          showFormError('本地端口须为 1024 至 65535 之间的整数。', 'cfPort')
+          return
+        }
+        if (customAccessMode === 'anonymous' && port === 6768) {
+          showFormError('安全限制：禁止对 Orca 本地服务端口（6768）开启匿名访问。', 'cfPort')
+          return
+        }
+        if (healthUrl) {
+          let parsedUrl = null
+          try {
+            parsedUrl = new URL(healthUrl)
+          } catch {}
+          const host = parsedUrl ? parsedUrl.hostname.toLowerCase() : ''
+          if (!parsedUrl || parsedUrl.protocol !== 'http:' || (host !== '127.0.0.1' && host !== 'localhost')) {
+            showFormError('本地健康检查地址仅允许 http://127.0.0.1:<端口>/... 或 http://localhost:<端口>/...。', 'cfHealthUrl')
+            return
+          }
+          if (parsedUrl.port !== String(port)) {
+            showFormError(`健康检查地址的端口须与上方本地端口（${port}）一致。`, 'cfHealthUrl')
+            return
+          }
+        }
+
+        const saveGen = formGeneration
+        customFormBusy = true
+        setFormLocked(true)
+        try {
+          const payload = {
+            id: customEditId || undefined,
+            label,
+            tunnelId,
+            port,
+            accessMode: customAccessMode,
+            healthUrl: healthUrl || null,
+            autoRestart,
+            primaryTunnelName: effectiveTunnelName()
+          }
+          const res = await orca.plugin.request('customSave', payload, { timeoutMs: 15000 })
+          if (saveGen !== formGeneration) return
+          if (res?.error) {
+            const targetField = /端口/.test(res.error)
+              ? 'cfPort'
+              : /健康检查/.test(res.error)
+                ? 'cfHealthUrl'
+                : /名称|ID|同名/.test(res.error)
+                  ? 'cfTunnelId'
+                  : null
+            showFormError(res.error, targetField)
+            return
+          }
+          customInlineError = ''
+          customFormBusy = false
+          setFormLocked(false)
+          closeCustomForm()
+          await refresh()
+        } catch {
+          if (saveGen === formGeneration) {
+            showFormError('保存配置失败，请稍后重试。')
+          }
+        } finally {
+          if (customFormBusy) {
+            customFormBusy = false
+            setFormLocked(false)
+          }
+        }
+      }
+
+      el('addCustomBtn').onclick = () => openCustomForm(null)
+      el('emptyAddCustomBtn').onclick = () => openCustomForm(null)
+      el('cfBackBtn').onclick = closeCustomForm
+      el('cfCancelBtn').onclick = closeCustomForm
+      el('customFormSection').addEventListener('submit', submitCustomForm)
+      el('customLoginBtn').onclick = runCustomLogin
+
+      el('cfAccessPrivate').onclick = () => {
+        if (!customEditLive && !customFormBusy) {
+          setFormAccessMode('private')
+          el('cfError').hidden = true
+        }
+      }
+      el('cfAccessAnon').onclick = () => {
+        if (!customEditLive && !customFormBusy) {
+          setFormAccessMode('anonymous')
+          el('cfError').hidden = true
+        }
+      }
+      for (const radio of [el('cfAccessPrivate'), el('cfAccessAnon')]) {
+        radio.addEventListener('keydown', (event) => {
+          if (customEditLive || customFormBusy) return
+          if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+            event.preventDefault()
+            const next = customAccessMode === 'private' ? 'anonymous' : 'private'
+            setFormAccessMode(next)
+            el('cfError').hidden = true
+            el(next === 'private' ? 'cfAccessPrivate' : 'cfAccessAnon').focus()
+          }
+        })
+      }
+
+      for (const fieldId of ['cfLabel', 'cfPort', 'cfHealthUrl']) {
+        el(fieldId).addEventListener('input', () => {
+          el(fieldId).removeAttribute('aria-invalid')
+          el('cfError').hidden = true
+        })
+      }
+
+      el('cfTunnelId').addEventListener('input', () => {
+        validateCustomTunnelIdInput()
+        el('cfError').hidden = true
+      })
+
+      el('cfTunnelSuggestBtn').onclick = () => {
+        const val = el('cfTunnelSuggestBtn').dataset.value || ''
+        if (!val) return
+        el('cfTunnelId').value = val
+        validateCustomTunnelIdInput()
+        el('cfError').hidden = true
       }
 
       document.addEventListener('visibilitychange', () => {
