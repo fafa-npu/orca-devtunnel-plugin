@@ -22,15 +22,19 @@ const DEFAULT_START_TIMEOUT_MS = 45000
 const SIGN_IN_MESSAGE =
   '需要先在当前电脑登录微软账号，才能开启通道（仅电脑需要登录）。'
 
-export function defaultStorePath({ env = process.env, platform = process.platform, home = homedir() } = {}) {
+export function defaultStoreDir({ env = process.env, platform = process.platform, home = homedir() } = {}) {
   if (platform === 'win32') {
     const raw = typeof env.LOCALAPPDATA === 'string' ? env.LOCALAPPDATA.trim().replace(/^"+|"+$/g, '').trim() : ''
     if (raw && /^[a-zA-Z]:[\\/]/.test(raw) && !/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(raw)) {
-      return join(raw, 'orca-devtunnel-plugin', 'custom-tunnels.json')
+      return join(raw, 'orca-devtunnel-plugin')
     }
-    return join(home, '.orca-devtunnel-plugin', 'custom-tunnels.json')
+    return join(home, '.orca-devtunnel-plugin')
   }
-  return join(home, '.config', 'orca-devtunnel-plugin', 'custom-tunnels.json')
+  return join(home, '.config', 'orca-devtunnel-plugin')
+}
+
+export function defaultStorePath(opts = {}) {
+  return join(defaultStoreDir(opts), 'custom-tunnels.json')
 }
 
 export function tunnelBaseName(tunnelId) {
@@ -126,6 +130,7 @@ export function validateCustomTunnelConfig(
   }
   const healthUrl = validateLocalHealthUrl(input.healthUrl, port)
   const autoRestart = input.autoRestart === undefined ? true : Boolean(input.autoRestart)
+  const autoStart = Boolean(input.autoStart)
   const id =
     typeof input.id === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(input.id.trim())
       ? input.id.trim()
@@ -138,7 +143,8 @@ export function validateCustomTunnelConfig(
     port,
     accessMode,
     healthUrl,
-    autoRestart
+    autoRestart,
+    autoStart
   }
 }
 
@@ -198,11 +204,11 @@ export function loadCustomTunnels(filePath, validationCtx = {}) {
   }
 }
 
-export function saveCustomTunnels(filePath, tunnels) {
+export function writeJsonAtomic(filePath, data) {
   const dir = dirname(filePath)
   mkdirSync(dir, { recursive: true, mode: 0o700 })
   const tmpPath = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-  const payload = `${JSON.stringify({ version: 1, tunnels }, null, 2)}\n`
+  const payload = `${JSON.stringify(data, null, 2)}\n`
   try {
     writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
     renameSync(tmpPath, filePath)
@@ -216,6 +222,10 @@ export function saveCustomTunnels(filePath, tunnels) {
     }
     throw error
   }
+}
+
+export function saveCustomTunnels(filePath, tunnels) {
+  writeJsonAtomic(filePath, { version: 1, tunnels })
 }
 
 export function isHostTokenRefreshFailure(text) {
@@ -546,6 +556,7 @@ export function createCustomTunnelManager({
       accessMode: entry.config.accessMode,
       healthUrl: entry.config.healthUrl,
       autoRestart: entry.config.autoRestart,
+      autoStart: entry.config.autoStart,
       statusKind: entry.statusKind,
       state: entry.state,
       busy: entry.busy,
@@ -974,7 +985,12 @@ export function createCustomTunnelManager({
 
   async function startInternal(
     entry,
-    { isAutoRestart = false, expectedEpoch = null, extraPrimaryNames = new Set() } = {}
+    {
+      isAutoRestart = false,
+      expectedEpoch = null,
+      extraPrimaryNames = new Set(),
+      isCancelled = null
+    } = {}
   ) {
     if (entries.get(entry.config.id) !== entry) {
       return { error: '未找到该附加通道配置。' }
@@ -1008,8 +1024,26 @@ export function createCustomTunnelManager({
     entry.state = isAutoRestart ? '正在自动重启通道…' : '正在核验并启动通道…'
     notify()
 
+    const abortIfCancelled = () => {
+      if (entry.epoch !== runEpoch || entry.stopping) {
+        return { error: '已取消', cancelled: true }
+      }
+      if (isCancelled?.()) {
+        entry.statusKind = 'stopped'
+        entry.state = '已停止'
+        entry.tunnelUrl = null
+        entry.lastError = null
+        return { error: '已取消', cancelled: true }
+      }
+      return null
+    }
+
     try {
       const blockedPorts = await getOrcaPorts()
+      let cancelled = abortIfCancelled()
+      if (cancelled) {
+        return cancelled
+      }
       if (
         entry.config.accessMode === 'anonymous' &&
         (entry.config.port === DEFAULT_ORCA_RPC_PORT || blockedPorts.has(entry.config.port))
@@ -1036,8 +1070,9 @@ export function createCustomTunnelManager({
       }
 
       const auth = await checkCliSignedIn()
-      if (entry.epoch !== runEpoch || entry.stopping) {
-        return { error: '已取消' }
+      cancelled = abortIfCancelled()
+      if (cancelled) {
+        return cancelled
       }
       if (!auth.signedIn) {
         if (isAutoRestart && !auth.loginRequired && entry.config.autoRestart) {
@@ -1054,8 +1089,9 @@ export function createCustomTunnelManager({
 
       let target = entry.config.tunnelId
       let inspected = await inspectCustomTunnel(target, entry.config, { allowEmpty: true })
-      if (entry.epoch !== runEpoch || entry.stopping) {
-        return { error: '已取消' }
+      cancelled = abortIfCancelled()
+      if (cancelled) {
+        return cancelled
       }
       if (inspected.error) {
         const isSecurityReject = /安全起见|访问控制|匿名访问|组织或租户|额外访问授权|其他转发端口|协议不符合/.test(
@@ -1117,8 +1153,9 @@ export function createCustomTunnelManager({
         target = resolveKnownTunnelId(inspected.info) || target
       }
 
-      if (entry.epoch !== runEpoch || entry.stopping) {
-        return { error: '已取消' }
+      cancelled = abortIfCancelled()
+      if (cancelled) {
+        return cancelled
       }
 
       if (inspected.needsPortCreate) {
@@ -1146,8 +1183,9 @@ export function createCustomTunnelManager({
         modifiedRemote = true
       }
 
-      if (entry.epoch !== runEpoch || entry.stopping) {
-        return { error: '已取消' }
+      cancelled = abortIfCancelled()
+      if (cancelled) {
+        return cancelled
       }
 
       if (inspected.needsAnonymousAccess) {
@@ -1168,8 +1206,9 @@ export function createCustomTunnelManager({
 
       if (modifiedRemote) {
         const verified = await inspectCustomTunnel(target, entry.config, { allowEmpty: false })
-        if (entry.epoch !== runEpoch || entry.stopping) {
-          return { error: '已取消' }
+        cancelled = abortIfCancelled()
+        if (cancelled) {
+          return cancelled
         }
         if (verified.error || verified.notFound) {
           const msg =
@@ -1623,6 +1662,54 @@ export function createCustomTunnelManager({
     }
   }
 
+  async function startAutoStart({ isCancelled } = {}) {
+    if (isCancelled?.()) {
+      return { attempted: 0, started: 0, failed: 0 }
+    }
+    const candidates = [...entries.values()].filter(
+      (entry) =>
+        entry.config.autoStart === true &&
+        !entry.busy &&
+        entry.statusKind !== 'running' &&
+        entry.statusKind !== 'starting' &&
+        entry.statusKind !== 'reconnecting'
+    )
+    let attempted = 0
+    let started = 0
+    let failed = 0
+    const results = await Promise.allSettled(
+      candidates.map(async (entry) => {
+        if (isCancelled?.()) {
+          return { cancelled: true }
+        }
+        attempted++
+        const res = await startInternal(entry, { isAutoRestart: false, isCancelled })
+        if (isCancelled?.()) {
+          if (
+            entry.child ||
+            entry.statusKind === 'running' ||
+            entry.statusKind === 'starting' ||
+            entry.statusKind === 'reconnecting'
+          ) {
+            await stop({ id: entry.config.id })
+          }
+          return { cancelled: true }
+        }
+        return res
+      })
+    )
+    for (const settled of results) {
+      if (settled.status === 'fulfilled') {
+        if (settled.value?.cancelled) continue
+        if (settled.value?.ok) started++
+        else failed++
+      } else {
+        failed++
+      }
+    }
+    return { attempted, started, failed }
+  }
+
   async function stopAll() {
     const ids = [...entries.keys()]
     await Promise.all(ids.map((id) => stop({ id })))
@@ -1634,6 +1721,7 @@ export function createCustomTunnelManager({
     save,
     remove,
     start,
+    startAutoStart,
     stop,
     restart,
     probeHealth: probeHealthById,

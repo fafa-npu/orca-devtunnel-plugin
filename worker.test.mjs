@@ -11,14 +11,19 @@ import {
   connectTokenClaims,
   controller,
   createCustomManager,
+  createPluginRuntime,
+  defaultPrimarySettingsPath,
   defaultTunnelName,
   executable,
   extractToken,
+  loadPrimarySettings,
   localOffer,
   parseCliJson,
   parseSignedInAccount,
   payload,
   redactSensitive,
+  runAutoStart,
+  savePrimarySettings,
   statusBarSummary,
   tunnelHost,
   tunnelTarget,
@@ -2807,5 +2812,544 @@ test('custom tunnel review fixes: error copy avoids mobile reset button, disabli
   await new Promise((resolve) => setTimeout(resolve, 160))
   assert.equal(children.length, countBefore)
 })
+
+test('primary settings persistence handles defaults, atomic roundtrip, corrupt recovery, setPrimarySettings validation, and collision protection', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-primary-settings-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const file = join(dir, 'primary-settings.json')
+
+  // Path helper matches platform/env conventions
+  assert.equal(
+    defaultPrimarySettingsPath({ platform: 'win32', env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' }, home: 'C:\\Users\\demo' }),
+    join('C:\\Users\\demo\\AppData\\Local', 'orca-devtunnel-plugin', 'primary-settings.json')
+  )
+  assert.equal(
+    defaultPrimarySettingsPath({ platform: 'win32', env: { LOCALAPPDATA: '..\\bad' }, home: 'C:\\Users\\demo' }),
+    join('C:\\Users\\demo', '.orca-devtunnel-plugin', 'primary-settings.json')
+  )
+  assert.equal(
+    defaultPrimarySettingsPath({ platform: 'linux', env: {}, home: '/home/demo' }),
+    join('/home/demo', '.config', 'orca-devtunnel-plugin', 'primary-settings.json')
+  )
+
+  // Missing file -> safe defaults
+  assert.deepEqual(loadPrimarySettings(file), { autoStart: false, namedTunnel: null })
+
+  // Atomic save & load round-trip with no leftover .tmp files
+  savePrimarySettings(file, { autoStart: true, namedTunnel: 'my-fixed-primary' })
+  assert.deepEqual(loadPrimarySettings(file), { autoStart: true, namedTunnel: 'my-fixed-primary' })
+  assert.equal(
+    readdirSync(dir).some((name) => name.endsWith('.tmp')),
+    false
+  )
+
+  // Corrupt JSON and invalid field values recover cleanly without throwing
+  writeFileSync(file, '{broken json', 'utf8')
+  assert.deepEqual(loadPrimarySettings(file), { autoStart: false, namedTunnel: null })
+  writeFileSync(file, JSON.stringify({ version: 1, autoStart: 'true', namedTunnel: 'INVALID NAME!' }), 'utf8')
+  assert.deepEqual(loadPrimarySettings(file), { autoStart: false, namedTunnel: null })
+
+  // Controller wiring: setPrimarySettings validation, persistence, and status() fields
+  const validFile = join(dir, 'ctrl-primary.json')
+  const launched = []
+  const ctrl = controller(
+    async () => result(),
+    (_port, tunnelName) => {
+      const child = makeFakeChild(9400 + launched.length)
+      launched.push({ tunnelName, child })
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 6768 at https://prim1234-6768.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${tunnelName}.asse\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(`${args[1]}.asse`, 6768)
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(`${args[2]}.asse`, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { settingsPath: validFile }
+  )
+
+  assert.equal(ctrl.status().autoStart, false)
+  assert.equal(ctrl.status().savedNamedTunnel, null)
+
+  // Invalid inputs rejected cleanly
+  assert.match(ctrl.setPrimarySettings({ autoStart: 'yes' }).error, /布尔值/)
+  assert.match(ctrl.setPrimarySettings({ namedTunnel: 'BAD_NAME' }).error, /通道名称无效/)
+
+  // Valid update persists and reflects in status()
+  const saved = ctrl.setPrimarySettings({ autoStart: true, namedTunnel: 'my-workstation' })
+  assert.equal(saved.ok, true)
+  assert.equal(saved.autoStart, true)
+  assert.equal(saved.namedTunnel, 'my-workstation')
+  assert.equal(ctrl.status().autoStart, true)
+  assert.equal(ctrl.status().savedNamedTunnel, 'my-workstation')
+  assert.deepEqual(loadPrimarySettings(validFile), { autoStart: true, namedTunnel: 'my-workstation' })
+
+  // Saved primary tunnel name is blocked from custom tunnel collision BEFORE primary has even started
+  const customStore = join(dir, 'custom-tunnels.json')
+  const customMgr = createCustomManager({
+    storePath: customStore,
+    livenessIntervalMs: 0,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => {
+      const st = ctrl.status()
+      return new Set([st.defaultTunnelName, st.namedTunnel, st.savedNamedTunnel].filter(Boolean))
+    }
+  })
+  const collision = await customMgr.save({
+    label: 'Collision Test',
+    tunnelId: 'my-workstation',
+    port: 3000,
+    accessMode: 'private'
+  })
+  assert.match(collision.error, /主通道冲突/)
+
+  // Clearing namedTunnel with empty string or null falls back cleanly
+  const cleared = ctrl.setPrimarySettings({ namedTunnel: '' })
+  assert.equal(cleared.ok, true)
+  assert.equal(cleared.namedTunnel, null)
+  assert.equal(ctrl.status().savedNamedTunnel, null)
+
+  // startNamed persists custom named tunnel automatically (best-effort)
+  const started = await ctrl.startNamed({ name: 'my-custom-primary' })
+  assert.equal(started.namedTunnel, 'my-custom-primary')
+  assert.equal(ctrl.status().savedNamedTunnel, 'my-custom-primary')
+  assert.deepEqual(loadPrimarySettings(validFile), { autoStart: true, namedTunnel: 'my-custom-primary' })
+  ctrl.stop()
+
+  // Disk write error on best-effort persist inside startNamed never fails startNamed
+  const brokenSettingsPath = dir // directory path -> writeFile/rename fails
+  const resilientCtrl = controller(
+    async () => result(),
+    (_port, tunnelName) => {
+      const child = makeFakeChild(9450)
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 6768 at https://res12345-6768.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${tunnelName}.asse\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(`${args[1]}.asse`, 6768)
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(`${args[2]}.asse`, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { settingsPath: brokenSettingsPath }
+  )
+  const resilientRes = await resilientCtrl.startNamed({ name: 'my-resilient-primary' })
+  assert.equal(resilientRes.namedTunnel, 'my-resilient-primary')
+  resilientCtrl.stop()
+})
+
+test('custom tunnel autoStart defaults false, stays compatible with v0.3.0 JSON, allows live toggle, and startAutoStart isolates failures & cancellation', async (t) => {
+  const { file } = makeTempStore(t)
+
+  // Legacy v0.3.0 JSON omitting autoStart loads safely with autoStart: false
+  writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      tunnels: [
+        {
+          id: 'legacy-1',
+          label: 'Legacy Svc',
+          tunnelId: 'legacy-svc.asse',
+          port: 3000,
+          accessMode: 'private',
+          healthUrl: null,
+          autoRestart: true
+        }
+      ]
+    }),
+    'utf8'
+  )
+  const loadedLegacy = loadCustomTunnels(file)
+  assert.equal(loadedLegacy.tunnels.length, 1)
+  assert.equal(loadedLegacy.tunnels[0].autoStart, false)
+
+  const launchedTargets = []
+  const children = []
+  let delayBeforeShow = null
+
+  const makeManager = () =>
+    createCustomManager({
+      storePath: file,
+      livenessIntervalMs: 0,
+      getOrcaPorts: async () => new Set([6768]),
+      getPrimaryTunnelNames: () => new Set(['orca-primary']),
+      launch: (target) => {
+        launchedTargets.push(target)
+        const child = makeFakeChild(9500 + children.length)
+        children.push(child)
+        const port = target.startsWith('svc-a') ? 3001 : target.startsWith('svc-c') ? 3003 : 3000
+        queueMicrotask(() => {
+          child.stdout.emit('data', `Hosting port ${port} at https://auto1234-${port}.asse.devtunnels.ms/\r\n`)
+          child.stdout.emit('data', `Ready to accept connections for tunnel: ${target}\r\n`)
+        })
+        return child
+      },
+      run: async (args) => {
+        if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+        if (args[0] === 'show') {
+          if (delayBeforeShow) await delayBeforeShow()
+          if (args[1] === 'svc-fail.asse') {
+            throw Object.assign(new Error('not found'), { stderr: 'Tunnel not found' })
+          }
+          const port = args[1].startsWith('svc-a') ? 3001 : args[1].startsWith('svc-c') ? 3003 : 3000
+          return privateShow(args[1], port)
+        }
+        if (args[0] === 'port' && args[1] === 'show') {
+          const port = args[2].startsWith('svc-a') ? 3001 : args[2].startsWith('svc-c') ? 3003 : 3000
+          return privatePortShow(args[2], port)
+        }
+        throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+      }
+    })
+
+  const mgr = makeManager()
+  assert.equal(mgr.status().tunnels[0].autoStart, false)
+
+  // Save new entries: one autoStart=true (succeeds), one autoStart=true (fails), one autoStart=false
+  const a = await mgr.save({
+    label: 'Svc A',
+    tunnelId: 'svc-a.asse',
+    port: 3001,
+    accessMode: 'private',
+    autoStart: true
+  })
+  const b = await mgr.save({
+    label: 'Svc Fail',
+    tunnelId: 'svc-fail.asse',
+    port: 3002,
+    accessMode: 'private',
+    autoStart: true
+  })
+  const c = await mgr.save({
+    label: 'Svc C',
+    tunnelId: 'svc-c.asse',
+    port: 3003,
+    accessMode: 'private',
+    autoStart: false
+  })
+  assert.equal(a.tunnel.autoStart, true)
+  assert.equal(b.tunnel.autoStart, true)
+  assert.equal(c.tunnel.autoStart, false)
+
+  // Reload from disk verifies persistence of autoStart
+  const mgr2 = makeManager()
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === a.tunnel.id).autoStart, true)
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === c.tunnel.id).autoStart, false)
+
+  // startAutoStart starts only autoStart=true entries and isolates svc-fail failure from svc-a
+  const summary = await mgr2.startAutoStart()
+  assert.deepEqual(summary, { attempted: 2, started: 1, failed: 1 })
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === a.tunnel.id).statusKind, 'running')
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === b.tunnel.id).statusKind, 'error')
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === c.tunnel.id).statusKind, 'stopped')
+  assert.deepEqual(launchedTargets, ['svc-a.asse'])
+
+  // Toggling autoStart on a running tunnel is allowed (not blocked by coreChanged)
+  const toggledLive = await mgr2.save({
+    id: a.tunnel.id,
+    label: 'Svc A',
+    tunnelId: 'svc-a.asse',
+    port: 3001,
+    accessMode: 'private',
+    autoStart: false
+  })
+  assert.equal(toggledLive.ok, true)
+  assert.equal(toggledLive.tunnel.autoStart, false)
+
+  // Re-enable autoStart on running svc-a -> calling startAutoStart skips already-running svc-a
+  await mgr2.save({
+    id: a.tunnel.id,
+    label: 'Svc A',
+    tunnelId: 'svc-a.asse',
+    port: 3001,
+    accessMode: 'private',
+    autoStart: true
+  })
+  await mgr2.remove({ id: b.tunnel.id })
+  const secondRun = await mgr2.startAutoStart()
+  assert.deepEqual(secondRun, { attempted: 0, started: 0, failed: 0 })
+  assert.equal(launchedTargets.length, 1)
+
+  // Cancellation before start and mid-flight prevents spawning children
+  await mgr2.stopAll()
+  const preCancelled = await mgr2.startAutoStart({ isCancelled: () => true })
+  assert.deepEqual(preCancelled, { attempted: 0, started: 0, failed: 0 })
+  assert.equal(launchedTargets.length, 1)
+
+  let cancelled = false
+  let releaseShow = null
+  delayBeforeShow = () =>
+    new Promise((resolve) => {
+      releaseShow = resolve
+    })
+  const midFlightPromise = mgr2.startAutoStart({ isCancelled: () => cancelled })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  cancelled = true
+  releaseShow()
+  const midFlightRes = await midFlightPromise
+  assert.equal(midFlightRes.started, 0)
+  assert.equal(launchedTargets.length, 1)
+  assert.equal(mgr2.status().tunnels.find((x) => x.id === a.tunnel.id).statusKind, 'stopped')
+})
+
+test('runAutoStart and activate/deactivate orchestrate opt-in auto-start non-blockingly, cancel cleanly, and surface signed-out state', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-autostart-runtime-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const primaryFile = join(dir, 'primary-settings.json')
+  const customFile = join(dir, 'custom-tunnels.json')
+
+  // 1. Both disabled -> runAutoStart does nothing and never invokes CLI
+  let cliCount = 0
+  const idlePrimary = controller(
+    async () => result(),
+    () => {
+      throw new Error('must not launch')
+    },
+    async () => {
+      cliCount++
+      throw new Error('must not call cli')
+    },
+    undefined,
+    undefined,
+    { settingsPath: primaryFile }
+  )
+  const idleCustom = createCustomManager({
+    storePath: customFile,
+    livenessIntervalMs: 0,
+    run: async () => {
+      cliCount++
+      throw new Error('must not call cli')
+    },
+    launch: () => {
+      throw new Error('must not launch')
+    }
+  })
+  const idleRes = await runAutoStart({
+    primarySettings: { autoStart: false, namedTunnel: null },
+    tunnel: idlePrimary,
+    customTunnels: idleCustom
+  })
+  assert.deepEqual(idleRes, { primary: 'skipped', custom: { attempted: 0, started: 0, failed: 0 } })
+  assert.equal(cliCount, 0)
+
+  // 2. Non-blocking activate() starts primary (with showQr: false, NEVER token) + enabled custom tunnel & updates statusBar
+  savePrimarySettings(primaryFile, { autoStart: true, namedTunnel: 'my-auto-primary' })
+  const tokenCalls = []
+  const primaryChildren = []
+  const customChildren = []
+  let gateShow = null
+
+  let rt = null
+  const primaryCtrl = controller(
+    async () => result(),
+    (_port, tunnelName) => {
+      const child = makeFakeChild(9600 + primaryChildren.length)
+      primaryChildren.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 6768 at https://prim9999-6768.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${tunnelName}.asse\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'token') tokenCalls.push(args)
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        if (gateShow) await gateShow()
+        return privateShow('my-auto-primary.asse', 6768)
+      }
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow('my-auto-primary.asse', 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { settingsPath: primaryFile, onChange: () => rt?.syncStatusBar() }
+  )
+
+  const customMgr = createCustomManager({
+    storePath: customFile,
+    livenessIntervalMs: 0,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => new Set([primaryCtrl.status().defaultTunnelName, 'my-auto-primary']),
+    onChange: () => rt?.syncStatusBar(),
+    launch: (target) => {
+      const child = makeFakeChild(9700 + customChildren.length)
+      customChildren.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', 'Hosting port 3000 at https://cust9999-3000.asse.devtunnels.ms/\r\n')
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${target}\r\n`)
+      })
+      return child
+    },
+    run: async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        if (gateShow) await gateShow()
+        return privateShow(args[1], 3000)
+      }
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(args[2], 3000)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    }
+  })
+
+  await customMgr.save({
+    label: 'Enabled Custom',
+    tunnelId: 'auto-svc.asse',
+    port: 3000,
+    accessMode: 'private',
+    autoStart: true
+  })
+  await customMgr.save({
+    label: 'Manual Custom',
+    tunnelId: 'manual-svc.asse',
+    port: 3001,
+    accessMode: 'private',
+    autoStart: false
+  })
+
+  const statusUpdates = []
+  const registeredHandlers = new Set()
+  const mockOrca = {
+    panels: {
+      handle(name) {
+        registeredHandlers.add(name)
+      }
+    },
+    host: {
+      call(method, payloadArg) {
+        if (method === 'statusBar.update') statusUpdates.push(payloadArg)
+        return Promise.resolve()
+      }
+    }
+  }
+
+  const gateResolvers = []
+  gateShow = () =>
+    new Promise((resolve) => {
+      gateResolvers.push(resolve)
+    })
+
+  rt = createPluginRuntime({
+    tunnel: primaryCtrl,
+    customTunnels: customMgr,
+    syncIntervalMs: 0
+  })
+
+  // activate() MUST return synchronously (not a Promise) while startup proceeds in background
+  const activateReturn = rt.activate(mockOrca)
+  assert.equal(activateReturn, undefined)
+  assert.equal(registeredHandlers.has('setPrimarySettings'), true)
+
+  // Wait a tick for microtask auto-start to enter 'starting'
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(primaryCtrl.status().statusKind, 'starting')
+  assert.ok(statusUpdates.some((u) => /启动中/.test(u.text)))
+
+  // Release gate so both primary and enabled custom tunnel reach running
+  gateShow = null
+  for (const resolve of gateResolvers.splice(0)) resolve()
+  await new Promise((resolve) => setTimeout(resolve, 60))
+
+  assert.equal(primaryCtrl.status().statusKind, 'running')
+  assert.equal(primaryCtrl.status().namedTunnel, 'my-auto-primary')
+  assert.equal(tokenCalls.length, 0, 'auto-start must NEVER mint a connect token or QR')
+  assert.equal(customMgr.status().tunnels.find((x) => x.tunnelId === 'auto-svc.asse').statusKind, 'running')
+  assert.equal(customMgr.status().tunnels.find((x) => x.tunnelId === 'manual-svc.asse').statusKind, 'stopped')
+  assert.match(statusUpdates.at(-1).text, /2 运行中/)
+
+  // 3. deactivate() cancels both queued AND mid-flight auto-start cleanly and stops running tunnels
+  await rt.deactivate()
+  assert.equal(primaryCtrl.status().statusKind, 'stopped')
+  assert.equal(customMgr.summary().running, 0)
+
+  const primaryCountBefore = primaryChildren.length
+  const customCountBefore = customChildren.length
+  rt.activate(mockOrca)
+  await rt.deactivate()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(primaryChildren.length, primaryCountBefore, 'deactivate must cancel queued primary auto-start')
+  assert.equal(customChildren.length, customCountBefore, 'deactivate must cancel queued custom auto-start')
+
+  // Mid-flight cancellation: deactivate while CLI show is still pending -> zero orphaned children
+  gateShow = () =>
+    new Promise((resolve) => {
+      gateResolvers.push(resolve)
+    })
+  rt.activate(mockOrca)
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  assert.equal(primaryCtrl.status().statusKind, 'starting')
+  await rt.deactivate()
+  gateShow = null
+  for (const resolve of gateResolvers.splice(0)) resolve()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(primaryChildren.length, primaryCountBefore, 'mid-flight deactivate must not spawn primary host')
+  assert.equal(customChildren.length, customCountBefore, 'mid-flight deactivate must not spawn custom host')
+  assert.equal(primaryCtrl.status().statusKind, 'stopped')
+  assert.equal(customMgr.summary().running, 0)
+
+  // 4. Signed-out state surfaces auth_required / login_required gracefully and updates statusBar
+  const signedOutUpdates = []
+  let signedOutRt = null
+  const signedOutPrimary = controller(
+    async () => result(),
+    () => {
+      throw new Error('must not launch when signed out')
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Not logged in.'
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { settingsPath: primaryFile, onChange: () => signedOutRt?.syncStatusBar() }
+  )
+  const signedOutCustom = createCustomManager({
+    storePath: customFile,
+    livenessIntervalMs: 0,
+    getOrcaPorts: async () => new Set([6768]),
+    getPrimaryTunnelNames: () => new Set([signedOutPrimary.status().defaultTunnelName, 'my-auto-primary']),
+    onChange: () => signedOutRt?.syncStatusBar(),
+    launch: () => {
+      throw new Error('must not launch when signed out')
+    },
+    run: async (args) => {
+      if (args[0] === 'user') return 'Not logged in.'
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    }
+  })
+  signedOutRt = createPluginRuntime({
+    tunnel: signedOutPrimary,
+    customTunnels: signedOutCustom,
+    syncIntervalMs: 0
+  })
+  signedOutRt.activate({
+    panels: { handle() {} },
+    host: {
+      call(method, payloadArg) {
+        if (method === 'statusBar.update') signedOutUpdates.push(payloadArg)
+        return Promise.resolve()
+      }
+    }
+  })
+  await new Promise((resolve) => setTimeout(resolve, 60))
+  assert.equal(signedOutPrimary.status().statusKind, 'auth_required')
+  assert.equal(signedOutCustom.status().tunnels.find((x) => x.tunnelId === 'auto-svc.asse').statusKind, 'login_required')
+  assert.equal(signedOutUpdates.at(-1).tone, 'warning')
+  assert.match(signedOutUpdates.at(-1).text, /需登录/)
+  await signedOutRt.deactivate()
+})
+
 
 

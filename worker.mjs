@@ -3,12 +3,12 @@ import { randomUUID } from 'node:crypto'
 import { STATUS_CODES } from 'node:http'
 import { StringDecoder } from 'node:string_decoder'
 import { promisify, stripVTControlCharacters } from 'node:util'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { isAbsolute, join, delimiter } from 'node:path'
 import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
 import { boundedLine, diagnosticFields, redactSensitive } from './host-output.mjs'
-import { createCustomTunnelManager } from './custom-tunnels.mjs'
+import { createCustomTunnelManager, defaultStoreDir, writeJsonAtomic } from './custom-tunnels.mjs'
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
@@ -38,6 +38,58 @@ export function defaultTunnelName(name = computer) {
     .replace(/^-|-$/g, '')
   const trimmed = (slug ? `orca-${slug}` : 'orca-desktop').slice(0, 40).replace(/-+$/, '')
   return tunnelNamePattern.test(trimmed) ? trimmed : 'orca-desktop'
+}
+
+export function defaultPrimarySettingsPath(opts = {}) {
+  return join(defaultStoreDir(opts), 'primary-settings.json')
+}
+
+export function loadPrimarySettings(filePath) {
+  const fallback = { autoStart: false, namedTunnel: null }
+  if (!filePath || !existsSync(filePath)) {
+    return fallback
+  }
+  let parsed
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'))
+  } catch {
+    return fallback
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return fallback
+  }
+  let namedTunnel = null
+  if (typeof parsed.namedTunnel === 'string' && parsed.namedTunnel.trim()) {
+    try {
+      namedTunnel = validateTunnelName(parsed.namedTunnel)
+    } catch {
+      namedTunnel = null
+    }
+  }
+  return {
+    autoStart: parsed.autoStart === true,
+    namedTunnel
+  }
+}
+
+export function savePrimarySettings(filePath, settings) {
+  const autoStart = settings?.autoStart === true
+  let namedTunnel = null
+  if (typeof settings?.namedTunnel === 'string' && settings.namedTunnel.trim()) {
+    namedTunnel = validateTunnelName(settings.namedTunnel)
+  } else if (
+    settings?.namedTunnel !== null &&
+    settings?.namedTunnel !== undefined &&
+    settings?.namedTunnel !== ''
+  ) {
+    throw new Error('Invalid tunnel name')
+  }
+  writeJsonAtomic(filePath, {
+    version: 1,
+    autoStart,
+    namedTunnel
+  })
+  return { autoStart, namedTunnel }
 }
 
 function findMatchingBrace(text, start) {
@@ -732,7 +784,8 @@ export function controller(
     ),
   run = cli,
   orcaCli = runOrcaCli,
-  killPid = forceKillPid
+  killPid = forceKillPid,
+  { settingsPath = null, onChange = () => {} } = {}
 ) {
   let state = '未开启'
   let running
@@ -741,8 +794,24 @@ export function controller(
   let busy = false
   let signedInAccount = null
   let signedInProvider = null
+  let primarySettings = settingsPath
+    ? loadPrimarySettings(settingsPath)
+    : { autoStart: false, namedTunnel: null }
   const suggestedTunnelName = defaultTunnelName(computer)
   const runningState = (session) => (session?.named ? '运行中' : '运行中（临时连接）')
+  const notify = () => {
+    try {
+      onChange()
+    } catch {
+      // Never allow observer errors to break tunnel control.
+    }
+  }
+  const reloadPrimarySettings = () => {
+    if (settingsPath) {
+      primarySettings = loadPrimarySettings(settingsPath)
+    }
+    return { ...primarySettings }
+  }
   const status = () => {
     const host = running?.host ?? null
     const tunnelId = host
@@ -769,6 +838,8 @@ export function controller(
       computer,
       defaultTunnelName: suggestedTunnelName,
       namedTunnel: running?.named ?? null,
+      savedNamedTunnel: primarySettings.namedTunnel,
+      autoStart: primarySettings.autoStart,
       tunnelUrl: host ? `https://${host}` : null,
       tunnelId,
       tokenExpiresAt: host ? (running.tokenExpiresAt ?? null) : null,
@@ -952,6 +1023,7 @@ export function controller(
           )
         }
         session.resolveClosed()
+        notify()
       })
       const tails = []
       session.timer = setTimeout(() => {
@@ -995,6 +1067,7 @@ export function controller(
             session.phase = '连接建立后'
             session.ready()
             state = runningState(session)
+            notify()
           }
         }
         function finish() {
@@ -1072,6 +1145,7 @@ export function controller(
     if (!initialSession?.host) {
       failure = undefined
     }
+    notify()
     const before = epoch
     try {
       const result = await action()
@@ -1095,6 +1169,7 @@ export function controller(
       return result
     } finally {
       busy = false
+      notify()
     }
   }
   async function ensureCliSignedIn() {
@@ -1311,6 +1386,20 @@ export function controller(
       }
       await stopAndWait()
     }
+    const nextSavedName =
+      primarySettings.namedTunnel === null && name === suggestedTunnelName ? null : name
+    if (nextSavedName !== primarySettings.namedTunnel) {
+      const next = { ...primarySettings, namedTunnel: nextSavedName }
+      primarySettings = next
+      if (settingsPath) {
+        try {
+          savePrimarySettings(settingsPath, next)
+        } catch {
+          // Best-effort persistence; never fail tunnel startup on settings write error.
+        }
+      }
+      notify()
+    }
     const before = epoch
     let freshlyVerified = false
     try {
@@ -1328,6 +1417,9 @@ export function controller(
           return { error: '已取消' }
         }
         let verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: true })
+        if (epoch !== before || failure) {
+          return { error: '已取消' }
+        }
         if (verified.error) {
           return { error: verified.error }
         }
@@ -1546,6 +1638,57 @@ export function controller(
       }
     }
   }
+  function setPrimarySettings(input = {}) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      return { error: '设置参数格式无效。' }
+    }
+    let nextAutoStart = primarySettings.autoStart
+    if ('autoStart' in input && input.autoStart !== undefined) {
+      if (typeof input.autoStart !== 'boolean') {
+        return { error: '自动开启选项必须为布尔值。' }
+      }
+      nextAutoStart = input.autoStart
+    }
+    let nextNamedTunnel = primarySettings.namedTunnel
+    if ('namedTunnel' in input && input.namedTunnel !== undefined) {
+      if (
+        input.namedTunnel === null ||
+        (typeof input.namedTunnel === 'string' && input.namedTunnel.trim() === '')
+      ) {
+        nextNamedTunnel = null
+      } else if (typeof input.namedTunnel === 'string') {
+        try {
+          nextNamedTunnel = validateTunnelName(input.namedTunnel)
+        } catch {
+          return {
+            error:
+              '通道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。'
+          }
+        }
+      } else {
+        return {
+          error:
+            '通道名称无效：仅支持 3-50 位小写字母、数字和连字符，且须以字母或数字开头和结尾。'
+        }
+      }
+    }
+    const next = { autoStart: nextAutoStart, namedTunnel: nextNamedTunnel }
+    if (settingsPath) {
+      try {
+        savePrimarySettings(settingsPath, next)
+      } catch {
+        return { error: '保存本地设置失败，请检查用户目录写入权限。' }
+      }
+    }
+    primarySettings = next
+    notify()
+    return {
+      ok: true,
+      autoStart: next.autoStart,
+      namedTunnel: next.namedTunnel,
+      status: status()
+    }
+  }
   function parseNamedInput(input, defaultShowQr) {
     if (typeof input === 'string') {
       return { name: input, showQr: defaultShowQr, stopAndSwitch: false }
@@ -1558,8 +1701,14 @@ export function controller(
   }
   return {
     start,
-    stop: () => stopSession(true, true),
+    stop: () => {
+      const next = stopSession(true, true)
+      notify()
+      return next
+    },
     status,
+    setPrimarySettings,
+    reloadPrimarySettings,
     code: (config) => exclusive(() => code(config)),
     connect: (input) => exclusive(() => connect(input), true),
     startNamed: (input) =>
@@ -1603,6 +1752,7 @@ export function statusBarSummary(primaryStatus, customSummary) {
   const hasError = pKind === 'error' || (customSummary?.error ?? 0) > 0
   const needsLogin = pKind === 'auth_required' || (customSummary?.loginRequired ?? 0) > 0
   const reconnecting = (customSummary?.reconnecting ?? 0) > 0
+  const starting = pKind === 'starting' || (customSummary?.starting ?? 0) > 0
 
   if (hasError) {
     return {
@@ -1642,12 +1792,195 @@ export function statusBarSummary(primaryStatus, customSummary) {
           : '手机远程连接运行中，点击打开侧栏管理'
     }
   }
+  if (starting) {
+    return {
+      id: 'tunnel',
+      text: 'Dev Tunnel · 启动中…',
+      tone: 'neutral',
+      tooltip: '正在启动通道，点击打开侧栏查看进度'
+    }
+  }
   return {
     id: 'tunnel',
     text: 'Dev Tunnel',
     tone: 'neutral',
     tooltip: '打开「手机远程连接」侧栏管理连接与附加通道'
   }
+}
+
+export async function runAutoStart({
+  primarySettings,
+  tunnel: primaryTunnel,
+  customTunnels: customManager,
+  onUpdate = () => {},
+  isCancelled = () => false
+} = {}) {
+  if (isCancelled()) {
+    return { primary: 'cancelled', custom: { attempted: 0, started: 0, failed: 0 } }
+  }
+
+  const tasks = []
+  let primaryResult = 'skipped'
+  let customResult = { attempted: 0, started: 0, failed: 0 }
+
+  if (primarySettings?.autoStart === true && primaryTunnel) {
+    const st = primaryTunnel.status?.() ?? {}
+    if (!st.active && !st.busy) {
+      const targetName =
+        primarySettings.namedTunnel ||
+        st.savedNamedTunnel ||
+        st.defaultTunnelName ||
+        defaultTunnelName()
+      const primaryTask = (async () => {
+        if (isCancelled()) {
+          primaryResult = 'cancelled'
+          return
+        }
+        const promise = primaryTunnel.startNamed({ name: targetName, showQr: false })
+        onUpdate()
+        const res = await promise
+        if (isCancelled()) {
+          primaryTunnel.stop?.()
+          primaryResult = 'cancelled'
+          return
+        }
+        primaryResult = res?.error ? (res.login ? 'auth_required' : 'error') : 'started'
+      })()
+        .catch(() => {
+          primaryResult = 'error'
+        })
+        .finally(() => {
+          onUpdate()
+        })
+      tasks.push(primaryTask)
+    }
+  }
+
+  if (customManager?.startAutoStart) {
+    const customTask = (async () => {
+      if (isCancelled()) {
+        return
+      }
+      const promise = customManager.startAutoStart({ isCancelled })
+      onUpdate()
+      customResult = await promise
+    })()
+      .catch(() => {
+        customResult = { attempted: 0, started: 0, failed: 1 }
+      })
+      .finally(() => {
+        onUpdate()
+      })
+    tasks.push(customTask)
+  }
+
+  if (tasks.length > 0) {
+    await Promise.allSettled(tasks)
+  }
+  return { primary: primaryResult, custom: customResult }
+}
+
+export function createPluginRuntime({
+  tunnel: primaryTunnel,
+  customTunnels: customManager,
+  syncIntervalMs = 5000,
+  onActivate = () => {}
+}) {
+  let activeOrca = null
+  let lastStatusBarKey = ''
+  let statusBarTimer = null
+  let activationGen = 0
+
+  function syncStatusBar() {
+    if (!activeOrca?.host?.call) {
+      return
+    }
+    const payload = statusBarSummary(primaryTunnel.status(), customManager.summary())
+    const key = JSON.stringify(payload)
+    if (key === lastStatusBarKey) {
+      return
+    }
+    lastStatusBarKey = key
+    void Promise.resolve(activeOrca.host.call('statusBar.update', payload)).catch(() => {
+      // Ignore on hosts without statusBar.update support.
+    })
+  }
+
+  function stopTimer() {
+    clearInterval(statusBarTimer)
+    statusBarTimer = null
+  }
+
+  function activate(orca) {
+    activationGen++
+    const myGen = activationGen
+    activeOrca = orca
+    lastStatusBarKey = ''
+    onActivate()
+    primaryTunnel.reloadPrimarySettings?.()
+    for (const [name, handler] of Object.entries(primaryTunnel)) {
+      if (name === 'reloadPrimarySettings') continue
+      orca.panels.handle(name, async (input, ctx) => {
+        try {
+          return await handler(input, ctx)
+        } finally {
+          syncStatusBar()
+        }
+      })
+    }
+    const customHandlers = {
+      customStatus: () => customManager.status(),
+      customSave: (input) => customManager.save(input),
+      customRemove: (input) => customManager.remove(input),
+      customStart: (input) => customManager.start(input),
+      customStop: (input) => customManager.stop(input),
+      customRestart: (input) => customManager.restart(input),
+      customProbeHealth: (input) => customManager.probeHealth(input)
+    }
+    for (const [name, handler] of Object.entries(customHandlers)) {
+      orca.panels.handle(name, async (input, ctx) => {
+        try {
+          return await handler(input, ctx)
+        } finally {
+          syncStatusBar()
+        }
+      })
+    }
+    syncStatusBar()
+    stopTimer()
+    if (syncIntervalMs > 0) {
+      statusBarTimer = setInterval(syncStatusBar, syncIntervalMs)
+      statusBarTimer.unref?.()
+    }
+
+    const st = primaryTunnel.status()
+    const primarySettings = {
+      autoStart: st.autoStart === true,
+      namedTunnel: st.savedNamedTunnel ?? null
+    }
+    const isCancelled = () => myGen !== activationGen || !activeOrca
+    queueMicrotask(() => {
+      if (isCancelled()) return
+      void runAutoStart({
+        primarySettings,
+        tunnel: primaryTunnel,
+        customTunnels: customManager,
+        onUpdate: syncStatusBar,
+        isCancelled
+      }).finally(syncStatusBar)
+    })
+  }
+
+  async function deactivate() {
+    activationGen++
+    stopTimer()
+    activeOrca = null
+    lastStatusBarKey = ''
+    primaryTunnel.stop()
+    await customManager.stopAll()
+  }
+
+  return { activate, deactivate, syncStatusBar, stopTimer }
 }
 
 export function createCustomManager(opts = {}) {
@@ -1680,25 +2013,13 @@ async function detectOrcaPorts() {
   return ports
 }
 
-const tunnel = controller()
-let activeOrca = null
-let lastStatusBarKey = ''
-let statusBarTimer = null
+let runtime = null
+const syncStatusBar = () => runtime?.syncStatusBar()
 
-function syncStatusBar() {
-  if (!activeOrca?.host?.call) {
-    return
-  }
-  const payload = statusBarSummary(tunnel.status(), customTunnels.summary())
-  const key = JSON.stringify(payload)
-  if (key === lastStatusBarKey) {
-    return
-  }
-  lastStatusBarKey = key
-  void Promise.resolve(activeOrca.host.call('statusBar.update', payload)).catch(() => {
-    // Ignore on hosts without statusBar.update support.
-  })
-}
+const tunnel = controller(undefined, undefined, undefined, undefined, undefined, {
+  settingsPath: defaultPrimarySettingsPath(),
+  onChange: syncStatusBar
+})
 
 const customTunnels = createCustomManager({
   getOrcaPorts: detectOrcaPorts,
@@ -1706,6 +2027,7 @@ const customTunnels = createCustomManager({
     const st = tunnel.status()
     const names = new Set([st.defaultTunnelName])
     if (st.namedTunnel) names.add(st.namedTunnel)
+    if (st.savedNamedTunnel) names.add(st.savedNamedTunnel)
     if (st.tunnelId) names.add(st.tunnelId)
     return names
   },
@@ -1719,8 +2041,7 @@ function registerProcessCleanup() {
   }
   processHooksRegistered = true
   const cleanup = () => {
-    clearInterval(statusBarTimer)
-    statusBarTimer = null
+    runtime?.stopTimer()
     try {
       tunnel.stop()
     } catch {
@@ -1745,46 +2066,15 @@ function registerProcessCleanup() {
   }
 }
 
+runtime = createPluginRuntime({
+  tunnel,
+  customTunnels,
+  onActivate: registerProcessCleanup
+})
+
 export default function activate(orca) {
-  activeOrca = orca
-  registerProcessCleanup()
-  for (const [name, handler] of Object.entries(tunnel)) {
-    orca.panels.handle(name, async (input, ctx) => {
-      try {
-        return await handler(input, ctx)
-      } finally {
-        syncStatusBar()
-      }
-    })
-  }
-  const customHandlers = {
-    customStatus: () => customTunnels.status(),
-    customSave: (input) => customTunnels.save(input),
-    customRemove: (input) => customTunnels.remove(input),
-    customStart: (input) => customTunnels.start(input),
-    customStop: (input) => customTunnels.stop(input),
-    customRestart: (input) => customTunnels.restart(input),
-    customProbeHealth: (input) => customTunnels.probeHealth(input)
-  }
-  for (const [name, handler] of Object.entries(customHandlers)) {
-    orca.panels.handle(name, async (input, ctx) => {
-      try {
-        return await handler(input, ctx)
-      } finally {
-        syncStatusBar()
-      }
-    })
-  }
-  syncStatusBar()
-  clearInterval(statusBarTimer)
-  statusBarTimer = setInterval(syncStatusBar, 5000)
-  statusBarTimer.unref?.()
+  return runtime.activate(orca)
 }
 export async function deactivate() {
-  clearInterval(statusBarTimer)
-  statusBarTimer = null
-  activeOrca = null
-  lastStatusBarKey = ''
-  tunnel.stop()
-  await customTunnels.stopAll()
+  return runtime.deactivate()
 }

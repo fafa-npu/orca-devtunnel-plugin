@@ -30,6 +30,7 @@
 
       @media (prefers-color-scheme: dark) {
         :root {
+          color-scheme: dark;
           --bg: var(--orca-background, #141416);
           --fg: var(--orca-foreground, #f4f4f5);
           --card: var(--orca-card, #1c1c20);
@@ -982,6 +983,43 @@
         background: color-mix(in srgb, var(--status-warn) 14%, transparent);
       }
 
+      .auto-start-badge {
+        font-size: 11px;
+        line-height: 1.35;
+        padding: 1px 7px;
+        border-radius: 999px;
+        background: var(--card);
+        color: var(--muted-fg);
+        border: 1px solid var(--border);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
+      .pref-card {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding: 10px 12px;
+        border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--card);
+      }
+
+      .pref-row {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+      }
+
+      .pref-feedback {
+        font-size: 12px;
+        line-height: 1.4;
+        color: var(--status-ok);
+        white-space: nowrap;
+        flex-shrink: 0;
+      }
+
       .health-group {
         display: inline-flex;
         align-items: center;
@@ -1285,6 +1323,20 @@
             <button id="stopBtn" type="button" class="btn btn-ghost" disabled>停止</button>
           </div>
         </div>
+
+        <div class="pref-card">
+          <div class="pref-row">
+            <label class="check-row" for="primaryAutoStart">
+              <input id="primaryAutoStart" type="checkbox" disabled />
+              <span>随插件启动自动开启</span>
+            </label>
+            <span id="primaryAutoStartFeedback" class="pref-feedback" aria-live="polite" hidden></span>
+          </div>
+          <p class="helper-text">
+            重启 Orca 或升级插件后自动开启固定通道，不会自动生成二维码。
+          </p>
+          <p id="primaryAutoStartError" class="feedback-err" role="alert" hidden></p>
+        </div>
       </section>
 
       <section id="qrCard" class="qr-card" aria-label="连接二维码" hidden>
@@ -1476,7 +1528,7 @@
           </div>
 
           <p id="cfLiveLockHint" class="helper-text" hidden>
-            通道运行中仅可修改显示名称、健康检查地址与自动重启；如需修改通道 ID、端口或权限请先停止。
+            通道运行中仅可修改显示名称、健康检查地址、自动重启与自动开启；如需修改通道 ID、端口或权限请先停止。
           </p>
 
           <div class="field">
@@ -1579,6 +1631,16 @@
             </p>
           </div>
 
+          <div class="field">
+            <label class="check-row" for="cfAutoStart">
+              <input id="cfAutoStart" type="checkbox" />
+              <span>随插件启动自动开启</span>
+            </label>
+            <p class="helper-text">
+              开启后，重启 Orca 或升级插件时会自动启动该通道。
+            </p>
+          </div>
+
           <p id="cfError" class="feedback-err" role="alert" hidden></p>
 
           <div class="form-actions">
@@ -1631,6 +1693,9 @@
       let inlineError = ''
       let lastValidatedName = null
       let lastNameValid = true
+      let primarySettingsBusy = false
+      let primaryFeedbackTimer = null
+      let lastSyncedPrimaryName = null
       let lastAction = { name: 'connectNamed', input: { showQr: true }, qrKind: 'named' }
 
       let qrTimer = null
@@ -2135,6 +2200,8 @@
           login = false,
           defaultTunnelName = '',
           namedTunnel = null,
+          savedNamedTunnel = null,
+          autoStart = false,
           tunnelUrl = null,
           tunnelId = null,
           tokenExpiresAt = null,
@@ -2144,11 +2211,30 @@
         } = result
 
         defaultName = defaultTunnelName || defaultName
+        const savedFromServer =
+          typeof savedNamedTunnel === 'string' && tunnelNameRe.test(savedNamedTunnel)
+            ? savedNamedTunnel
+            : ''
         if (!tunnelNameInitialized && defaultName) {
-          el('tunnelName').value = readSavedName() || defaultName
+          el('tunnelName').value = savedFromServer || readSavedName() || defaultName
+          lastSyncedPrimaryName = savedFromServer || null
           tunnelNameInitialized = true
           validateNameInput()
+        } else if (
+          tunnelNameInitialized &&
+          savedFromServer &&
+          savedFromServer !== lastSyncedPrimaryName &&
+          document.activeElement !== el('tunnelName')
+        ) {
+          el('tunnelName').value = savedFromServer
+          lastSyncedPrimaryName = savedFromServer
+          validateNameInput()
         }
+
+        if (!primarySettingsBusy) {
+          el('primaryAutoStart').checked = Boolean(autoStart)
+        }
+        el('primaryAutoStart').disabled = primarySettingsBusy
 
         if (!result.sessionId || result.sessionId !== sessionId) {
           clearQr()
@@ -2678,6 +2764,87 @@
 
       el('loadDevicesBtn').onclick = () => loadDevices()
 
+      function showPrimaryAutoStartSaved() {
+        const fb = el('primaryAutoStartFeedback')
+        fb.textContent = '已保存'
+        fb.hidden = false
+        clearTimeout(primaryFeedbackTimer)
+        primaryFeedbackTimer = setTimeout(() => {
+          fb.hidden = true
+        }, 1800)
+      }
+
+      async function savePrimarySettingsPatch(patch, { revertCheckboxOnError = false } = {}) {
+        const prevChecked = Boolean(lastStatus?.autoStart)
+        primarySettingsBusy = true
+        el('primaryAutoStart').disabled = true
+        el('primaryAutoStartError').hidden = true
+        el('primaryAutoStartError').textContent = ''
+        try {
+          const res = await orca.plugin.request('setPrimarySettings', patch, { timeoutMs: 15000 })
+          if (res?.error) {
+            if (revertCheckboxOnError) {
+              el('primaryAutoStart').checked = prevChecked
+            }
+            el('primaryAutoStartError').textContent = res.error
+            el('primaryAutoStartError').hidden = false
+            return false
+          }
+          if ('namedTunnel' in patch) {
+            lastSyncedPrimaryName = res?.namedTunnel ?? null
+          }
+          if (res?.status) {
+            render(res.status)
+          } else if (lastStatus) {
+            lastStatus = {
+              ...lastStatus,
+              autoStart:
+                typeof res?.autoStart === 'boolean' ? res.autoStart : lastStatus.autoStart,
+              savedNamedTunnel:
+                'namedTunnel' in patch ? (res?.namedTunnel ?? null) : lastStatus.savedNamedTunnel
+            }
+          }
+          if ('autoStart' in patch) {
+            showPrimaryAutoStartSaved()
+          }
+          return true
+        } catch {
+          if (revertCheckboxOnError) {
+            el('primaryAutoStart').checked = prevChecked
+          }
+          el('primaryAutoStartError').textContent = '保存设置失败，请稍后重试。'
+          el('primaryAutoStartError').hidden = false
+          return false
+        } finally {
+          primarySettingsBusy = false
+          if (lastStatus) {
+            el('primaryAutoStart').checked = Boolean(lastStatus.autoStart)
+          }
+          el('primaryAutoStart').disabled = false
+        }
+      }
+
+      function syncTunnelNameToDisk() {
+        if (!tunnelNameInitialized) return
+        const raw = el('tunnelName').value.trim()
+        if (raw && !tunnelNameRe.test(raw)) return
+        const nextValue = !raw || (raw === defaultName && !lastSyncedPrimaryName) ? null : raw
+        if (nextValue === lastSyncedPrimaryName) return
+        void savePrimarySettingsPatch({ namedTunnel: nextValue })
+      }
+
+      el('primaryAutoStart').addEventListener('change', () => {
+        const nextAutoStart = el('primaryAutoStart').checked
+        const patch = { autoStart: nextAutoStart }
+        const rawName = el('tunnelName').value.trim()
+        if (!rawName) {
+          patch.namedTunnel = null
+        } else if (tunnelNameRe.test(rawName)) {
+          patch.namedTunnel = rawName === defaultName && !lastSyncedPrimaryName ? null : rawName
+        }
+        void savePrimarySettingsPatch(patch, { revertCheckboxOnError: true })
+      })
+
       el('tunnelName').addEventListener('input', () => {
         inlineError = ''
         el('resetConfirmBox').hidden = true
@@ -2685,6 +2852,8 @@
         validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
       })
+
+      el('tunnelName').addEventListener('change', syncTunnelNameToDisk)
 
       el('nameSuggestBtn').onclick = () => {
         const value = el('nameSuggestBtn').dataset.value || ''
@@ -2694,6 +2863,7 @@
         el('resetFeedback').hidden = true
         validateNameInput({ persist: true })
         if (lastStatus) render(lastStatus)
+        syncTunnelNameToDisk()
       }
 
       // --- Custom Tunnels UI & Tab Navigation ---
@@ -2811,6 +2981,7 @@
         el('cfAccessAnon').disabled = locked || customEditLive
         el('cfHealthUrl').disabled = locked
         el('cfAutoRestart').disabled = locked
+        el('cfAutoStart').disabled = locked
         el('cfSaveBtn').disabled = locked
         el('cfSaveBtn').textContent = locked ? '保存中…' : '保存配置'
         el('cfCancelBtn').disabled = locked
@@ -2863,6 +3034,7 @@
         el('cfPort').value = item ? String(item.port) : ''
         el('cfHealthUrl').value = item && item.healthUrl ? item.healthUrl : ''
         el('cfAutoRestart').checked = item ? item.autoRestart !== false : true
+        el('cfAutoStart').checked = Boolean(item && item.autoStart)
         setFormAccessMode(item ? item.accessMode : 'private')
 
         el('cfLiveLockHint').hidden = !customEditLive
@@ -3053,6 +3225,13 @@
           accessSpan.textContent = '仅本人'
         }
         metaRow.appendChild(accessSpan)
+
+        if (item.autoStart) {
+          const autoStartSpan = document.createElement('span')
+          autoStartSpan.className = 'auto-start-badge'
+          autoStartSpan.textContent = '自启动'
+          metaRow.appendChild(autoStartSpan)
+        }
 
         const isItemBusy = busyCustomIds.has(item.id) || Boolean(item.busy) || customLoginBusy
         const isRemoving = removingCustomIds.has(item.id)
@@ -3347,6 +3526,7 @@
         const portRaw = el('cfPort').value.trim()
         const healthUrl = el('cfHealthUrl').value.trim()
         const autoRestart = el('cfAutoRestart').checked
+        const autoStart = el('cfAutoStart').checked
 
         if (!label) {
           showFormError('请填写显示名称。', 'cfLabel')
@@ -3393,6 +3573,7 @@
             accessMode: customAccessMode,
             healthUrl: healthUrl || null,
             autoRestart,
+            autoStart,
             primaryTunnelName: effectiveTunnelName()
           }
           const res = await orca.plugin.request('customSave', payload, { timeoutMs: 15000 })
