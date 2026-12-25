@@ -154,6 +154,7 @@
       }
 
       .status-dot[data-kind='starting'],
+      .status-dot[data-kind='reconnecting'],
       .status-dot[data-kind='auth_required'] {
         background: var(--status-warn);
       }
@@ -1288,6 +1289,20 @@
           </button>
         </div>
 
+        <div id="reconnectingActions" class="actions-stack" hidden>
+          <div class="actions-row">
+            <button id="retryQuietBtn" type="button" class="btn btn-primary" disabled>
+              直接开启
+            </button>
+            <button id="stopReconnectBtn" type="button" class="btn btn-ghost" disabled>
+              停止
+            </button>
+          </div>
+          <button id="retryWithQrBtn" type="button" class="btn btn-secondary btn-full" disabled>
+            刷新连接码
+          </button>
+        </div>
+
         <div id="runningSection" class="actions-stack" hidden>
           <div class="readout">
             <div class="readout-row">
@@ -1712,6 +1727,7 @@
       const statusLabels = {
         stopped: '未开启',
         starting: '连接中…',
+        reconnecting: '自动重连中',
         running: '运行中',
         auth_required: '需登录',
         error: '出错'
@@ -2253,12 +2269,18 @@
           mobileDot.dataset.kind = effectiveKind
         }
 
+        const isReconnecting = statusKind === 'reconnecting'
         const alertBanner = el('alertBanner')
-        const showStatusAlert = statusKind === 'auth_required' || statusKind === 'error'
+        const showStatusAlert =
+          statusKind === 'auth_required' || statusKind === 'error' || isReconnecting
         const bannerMessage = inlineError || (showStatusAlert ? state : '')
         if (bannerMessage) {
           alertBanner.hidden = false
-          alertBanner.dataset.tone = login ? 'warn' : 'error'
+          alertBanner.dataset.tone = inlineError
+            ? 'error'
+            : login || isReconnecting
+              ? 'warn'
+              : 'error'
           el('alertText').textContent = bannerMessage
           el('loginBtn').hidden = busy || result.busy || !login
         } else {
@@ -2269,26 +2291,30 @@
         const pending = busy || !!result.busy
         const runningNamed = active && mode === 'named'
         const runningEphemeral = active && mode === 'ephemeral'
-        const isRunning = runningNamed || runningEphemeral
+        const isRunning = !isReconnecting && (runningNamed || runningEphemeral)
 
         el('switchBanner').hidden = !runningEphemeral
         el('switchModeBtn').disabled = pending
 
         const nameOk = validateNameInput()
-        el('stoppedActions').hidden = isRunning
+        el('stoppedActions').hidden = isRunning || isReconnecting
+        el('reconnectingActions').hidden = !isReconnecting
         el('runningSection').hidden = !isRunning
 
         el('startQuietBtn').textContent = hasPairedBeforeCache
           ? '直接开启（沿用 24 小时内的连接码）'
           : '直接开启（手机已有未过期连接码）'
 
-        el('startWithQrBtn').disabled = pending || isRunning || !nameOk
-        el('startQuietBtn').disabled = pending || isRunning || !nameOk
+        el('startWithQrBtn').disabled = pending || isRunning || isReconnecting || !nameOk
+        el('startQuietBtn').disabled = pending || isRunning || isReconnecting || !nameOk
+        el('retryQuietBtn').disabled = pending || !nameOk
+        el('retryWithQrBtn').disabled = pending || !nameOk
+        el('stopReconnectBtn').disabled = busy
         el('refreshCodeBtn').disabled = pending || !sessionId
         el('stopBtn').disabled = pending
 
-        el('tunnelName').disabled = pending || runningNamed
-        el('nameLockedHint').hidden = !runningNamed
+        el('tunnelName').disabled = pending || runningNamed || isReconnecting
+        el('nameLockedHint').hidden = !(runningNamed || isReconnecting)
         el('resetTunnelBtn').disabled = pending || !nameOk
         el('confirmResetBtn').disabled = pending
 
@@ -2345,8 +2371,8 @@
           el('activeTunnelUrl').title = tunnelUrl
         }
 
-        el('createEphemeralBtn').disabled = pending || isRunning
-        el('ephemeralConflictHint').hidden = !isRunning
+        el('createEphemeralBtn').disabled = pending || isRunning || isReconnecting
+        el('ephemeralConflictHint').hidden = !(isRunning || isReconnecting)
       }
 
       async function refresh() {
@@ -2389,7 +2415,13 @@
           customLoginBusy ||
           customFormBusy ||
           (cs && (cs.starting > 0 || cs.reconnecting > 0))
-        return busy || lastStatus?.busy || lastStatus?.statusKind === 'starting' || customActive
+        return (
+          busy ||
+          lastStatus?.busy ||
+          lastStatus?.statusKind === 'starting' ||
+          lastStatus?.statusKind === 'reconnecting' ||
+          customActive
+        )
           ? 1500
           : 3000
       }
@@ -2507,6 +2539,29 @@
       }
 
       el('stopBtn').onclick = () => run('stop', {})
+      el('stopReconnectBtn').onclick = () => run('stop', {})
+
+      el('retryQuietBtn').onclick = () => {
+        if (!validateNameInput()) {
+          el('settingsDetails').open = true
+          return
+        }
+        const name = lastStatus?.namedTunnel || effectiveTunnelName()
+        saveTunnelName(name)
+        lastAction = { name: 'startNamed', input: { name }, qrKind: null }
+        run('startNamed', { name })
+      }
+
+      el('retryWithQrBtn').onclick = () => {
+        if (!validateNameInput()) {
+          el('settingsDetails').open = true
+          return
+        }
+        const name = lastStatus?.namedTunnel || effectiveTunnelName()
+        saveTunnelName(name)
+        lastAction = { name: 'connectNamed', input: { name, showQr: true }, qrKind: 'named' }
+        run('connectNamed', { name, showQr: true }, { qrKind: 'named' })
+      }
 
       el('switchModeBtn').onclick = () => {
         if (!validateNameInput()) {

@@ -8,7 +8,20 @@ import { isAbsolute, join, delimiter } from 'node:path'
 import { constants, hostname } from 'node:os'
 import qr from './qr.mjs'
 import { boundedLine, diagnosticFields, redactSensitive } from './host-output.mjs'
-import { createCustomTunnelManager, defaultStoreDir, writeJsonAtomic } from './custom-tunnels.mjs'
+import {
+  createCustomTunnelManager,
+  defaultStoreDir,
+  extractHostConnections,
+  isAuthExpiryOutput,
+  isHostTokenRefreshFailure,
+  writeJsonAtomic
+} from './custom-tunnels.mjs'
+
+const DEFAULT_PRIMARY_BACKOFF_MS = [3000, 10000, 30000, 60000]
+const DEFAULT_PRIMARY_MAX_CONSECUTIVE_RESTARTS = 5
+const DEFAULT_PRIMARY_LIVENESS_INTERVAL_MS = 60000
+const DEFAULT_PRIMARY_ZOMBIE_GRACE_MS = 30000
+const DEFAULT_PRIMARY_STABLE_RESET_MS = 300000
 
 const guid =
   /^(?!00000000-0000-0000-0000-000000000000$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i
@@ -771,6 +784,15 @@ export function verifySinglePort(info, expectedPort, { allowEmpty = false } = {}
   return { ok: true, needsPortCreate: false }
 }
 
+function isPermanentOrSecurityError(message) {
+  if (typeof message !== 'string') {
+    return false
+  }
+  return /访问被拒绝|配额已满|参数不被当前版本识别|地址已被占用|找不到 Dev Tunnels 工具|请安装微软 Dev Tunnels CLI|请将官方 orca\.exe|安全起见|访问控制|匿名访问|组织或租户|额外访问授权|其他转发端口|协议不符合|已被外部删除|未找到该固定通道/.test(
+    message
+  )
+}
+
 export function controller(
   read = readLocal,
   launch = (port, tunnelName) =>
@@ -785,13 +807,32 @@ export function controller(
   run = cli,
   orcaCli = runOrcaCli,
   killPid = forceKillPid,
-  { settingsPath = null, onChange = () => {} } = {}
+  {
+    settingsPath = null,
+    onChange = () => {},
+    livenessIntervalMs = DEFAULT_PRIMARY_LIVENESS_INTERVAL_MS,
+    zombieGraceMs = DEFAULT_PRIMARY_ZOMBIE_GRACE_MS,
+    stableResetMs = DEFAULT_PRIMARY_STABLE_RESET_MS,
+    backoffMs = DEFAULT_PRIMARY_BACKOFF_MS,
+    maxConsecutiveRestarts = DEFAULT_PRIMARY_MAX_CONSECUTIVE_RESTARTS
+  } = {}
 ) {
   let state = '未开启'
   let running
   let epoch = 0
+  let recoveryGen = 0
   let failure
   let busy = false
+  let reconnecting = false
+  let reconnectTarget = null
+  let recovering = false
+  let reconnectTimer = null
+  let stableTimer = null
+  let livenessTimer = null
+  let livenessInFlight = false
+  let consecutiveRestarts = 0
+  let lastRecoveryAt = null
+  let lastRecoveryReason = null
   let signedInAccount = null
   let signedInProvider = null
   let primarySettings = settingsPath
@@ -812,40 +853,78 @@ export function controller(
     }
     return { ...primarySettings }
   }
+  function clearWatchdogTimers({ keepReconnect = false } = {}) {
+    clearInterval(livenessTimer)
+    livenessTimer = null
+    clearTimeout(stableTimer)
+    stableTimer = null
+    if (!keepReconnect) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+      reconnecting = false
+      reconnectTarget = null
+    }
+  }
+  function cancelPendingReconnect({ resetCounter = false } = {}) {
+    if (reconnecting || recovering || reconnectTimer) {
+      recoveryGen++
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+      reconnecting = false
+      reconnectTarget = null
+      recovering = false
+    }
+    if (resetCounter) {
+      consecutiveRestarts = 0
+    }
+  }
   const status = () => {
     const host = running?.host ?? null
     const tunnelId = host
       ? (running.tunnelId ?? (running.named ? `${running.named}.${host.split('.')[1]}` : null))
       : null
     const isLoginNeeded = failure?.includes(signIn) ?? false
+    const isRunningHost = Boolean(host && !running.stopping && !running.exited && !running.recovering)
+    const isReconnecting = !isLoginNeeded && !failure && !isRunningHost && (reconnecting || recovering)
     const statusKind = isLoginNeeded
       ? 'auth_required'
       : failure
         ? 'error'
-        : host && !running.stopping && !running.exited
-          ? 'running'
-          : busy || !!running
-            ? 'starting'
-            : 'stopped'
+        : isReconnecting
+          ? 'reconnecting'
+          : isRunningHost
+            ? 'running'
+            : busy || !!running
+              ? 'starting'
+              : 'stopped'
     return {
       statusKind,
-      mode: running ? (running.named ? 'named' : 'ephemeral') : null,
+      mode: running
+        ? running.named
+          ? 'named'
+          : 'ephemeral'
+        : isReconnecting && reconnectTarget
+          ? 'named'
+          : null,
       state: failure ?? state,
       login: isLoginNeeded,
       busy: busy || !!running?.stopping || !!running?.exited,
-      sessionId: host ? running.id : null,
+      sessionId: isRunningHost ? running.id : null,
       active: !!running,
       computer,
       defaultTunnelName: suggestedTunnelName,
-      namedTunnel: running?.named ?? null,
+      namedTunnel: running?.named ?? (isReconnecting ? reconnectTarget : null),
       savedNamedTunnel: primarySettings.namedTunnel,
       autoStart: primarySettings.autoStart,
-      tunnelUrl: host ? `https://${host}` : null,
-      tunnelId,
-      tokenExpiresAt: host ? (running.tokenExpiresAt ?? null) : null,
+      tunnelUrl: isRunningHost ? `https://${host}` : null,
+      tunnelId: isRunningHost ? tunnelId : null,
+      tokenExpiresAt: isRunningHost ? (running.tokenExpiresAt ?? null) : null,
       signedInAccount,
       signedInProvider,
-      securityVerified: !!(host && running?.verified)
+      securityVerified: !!(isRunningHost && running?.verified),
+      consecutiveRestarts,
+      lastRecoveryAt,
+      lastRecoveryReason
     }
   }
   function fail(message) {
@@ -854,21 +933,34 @@ export function controller(
   function stopSession(cancel = true, clearFailure = cancel) {
     if (cancel) {
       epoch++
+      recoveryGen++
+      clearWatchdogTimers()
+      recovering = false
+      if (clearFailure) {
+        consecutiveRestarts = 0
+      }
+    } else {
+      clearWatchdogTimers({ keepReconnect: reconnecting || recovering })
     }
     if (clearFailure) {
       failure = undefined
     }
     const session = running
     if (!session) {
-      if (clearFailure) {
+      if (clearFailure && !reconnecting && !recovering) {
         state = '未开启'
       }
       return status()
     }
+    if (cancel) {
+      session.recovering = false
+    }
     if (session.exited) {
       if (clearFailure) {
         session.stopping = true
-        state = '未开启'
+        if (!session.recovering) {
+          state = '未开启'
+        }
       }
       return status()
     }
@@ -884,7 +976,9 @@ export function controller(
     session.verified = false
     session.stopping = true
     if (session.child) {
-      state = '正在停止…'
+      if (!session.recovering) {
+        state = '正在停止…'
+      }
       try {
         if (!session.child.kill() && running === session) {
           if (Number.isInteger(session.child.pid) && session.child.pid > 0) {
@@ -903,17 +997,19 @@ export function controller(
       }
     } else {
       running = undefined
-      state = '未开启'
+      if (!session.recovering) {
+        state = '未开启'
+      }
       session.resolveClosed?.()
     }
     return status()
   }
-  async function stopAndWait() {
+  async function stopAndWait(clearFailure = true) {
     const prev = running
     if (!prev) {
       return
     }
-    stopSession(false, true)
+    stopSession(false, clearFailure)
     let timer
     await Promise.race([
       prev.closedPromise,
@@ -933,6 +1029,256 @@ export function controller(
       clearTimeout(timer)
     }
   }
+  async function failClosedWatchdogStop(errorMessage, { clearSignedIn = false } = {}) {
+    recoveryGen++
+    clearWatchdogTimers()
+    recovering = false
+    consecutiveRestarts = 0
+    if (clearSignedIn) {
+      signedInAccount = null
+      signedInProvider = null
+    }
+    fail(errorMessage)
+    if (running) {
+      running.recovering = false
+      await stopAndWait(false)
+    }
+    notify()
+  }
+  function startStableResetTimer(session) {
+    clearTimeout(stableTimer)
+    if (stableResetMs <= 0) {
+      consecutiveRestarts = 0
+      return
+    }
+    stableTimer = setTimeout(() => {
+      stableTimer = null
+      if (running === session && session.host && !session.stopping && !session.recovering) {
+        consecutiveRestarts = 0
+      }
+    }, stableResetMs)
+    stableTimer.unref?.()
+  }
+  function startLivenessLoop(session) {
+    clearInterval(livenessTimer)
+    if (livenessIntervalMs <= 0) {
+      return
+    }
+    livenessTimer = setInterval(() => {
+      void runLivenessTick(session)
+    }, livenessIntervalMs)
+    livenessTimer.unref?.()
+  }
+  async function runLivenessTick(session) {
+    if (
+      running !== session ||
+      !session.host ||
+      !session.named ||
+      session.stopping ||
+      session.recovering ||
+      busy ||
+      livenessInFlight
+    ) {
+      return
+    }
+    livenessInFlight = true
+    const myGen = recoveryGen
+    try {
+      const target = session.tunnelId ?? session.named
+      let showRaw
+      try {
+        showRaw = await run(['show', target, '--json'])
+      } catch (error) {
+        if (
+          myGen !== recoveryGen ||
+          running !== session ||
+          session.stopping ||
+          session.recovering
+        ) {
+          return
+        }
+        if (isTunnelNotFound(error)) {
+          await failClosedWatchdogStop(
+            '该固定通道已被外部删除或不存在，已停止连接。请重新点击「开启并生成连接码」。'
+          )
+          return
+        }
+        const rawErr = `${error?.stderr ?? ''}\n${error?.stdout ?? ''}\n${error?.message ?? ''}`
+        const diag = diagnostic(rawErr)
+        if (diag?.includes(signIn) || isAuthExpiryOutput(rawErr)) {
+          await failClosedWatchdogStop(signIn, { clearSignedIn: true })
+          return
+        }
+        if (isHostTokenRefreshFailure(rawErr)) {
+          await recoverNamed(session.named, myGen, '通道令牌刷新失效，正在自动恢复…', { session })
+        }
+        return
+      }
+      if (
+        myGen !== recoveryGen ||
+        running !== session ||
+        session.stopping ||
+        session.recovering
+      ) {
+        return
+      }
+      let info
+      try {
+        info = extractTunnelInfo(showRaw)
+      } catch {
+        return
+      }
+      const aclError = verifyStrictPrivateAcl(info)
+      if (aclError) {
+        await failClosedWatchdogStop(aclError)
+        return
+      }
+      const portCheck = verifySinglePort(info, session.port, { allowEmpty: false })
+      if (portCheck.error) {
+        await failClosedWatchdogStop(portCheck.error)
+        return
+      }
+      const hostCount = extractHostConnections(info)
+      if (hostCount === 0 && session.startedAt > 0 && Date.now() - session.startedAt >= zombieGraceMs) {
+        session.zeroHostChecks++
+        if (session.zeroHostChecks >= 2) {
+          await recoverNamed(session.named, myGen, '宿主机云端连接已断开，正在自动恢复…', {
+            session
+          })
+        }
+      } else if (hostCount !== null && hostCount > 0) {
+        session.zeroHostChecks = 0
+      }
+    } finally {
+      livenessInFlight = false
+    }
+  }
+  function scheduleNamedReconnect(targetName, myGen, reason) {
+    if (myGen !== recoveryGen) {
+      return
+    }
+    if (consecutiveRestarts >= maxConsecutiveRestarts) {
+      clearWatchdogTimers()
+      recovering = false
+      fail(
+        `固定通道连续自动重连 ${maxConsecutiveRestarts} 次均未恢复，请检查网络或登录状态后点击「直接开启」或「刷新连接码」重试。`
+      )
+      notify()
+      return
+    }
+    const idx = Math.min(consecutiveRestarts, backoffMs.length - 1)
+    const delay = backoffMs[idx]
+    consecutiveRestarts++
+    lastRecoveryAt = Date.now()
+    lastRecoveryReason = redactSensitive(reason)
+    failure = undefined
+    reconnecting = true
+    reconnectTarget = targetName
+    const seconds = Math.max(1, Math.round(delay / 1000))
+    state = `连接已断开，${seconds} 秒后自动重连（第 ${consecutiveRestarts}/${maxConsecutiveRestarts} 次）…`
+    notify()
+
+    clearTimeout(reconnectTimer)
+    const fire = () => {
+      reconnectTimer = null
+      if (myGen !== recoveryGen) {
+        return
+      }
+      if (busy || running) {
+        reconnectTimer = setTimeout(fire, 50)
+        reconnectTimer.unref?.()
+        return
+      }
+      void runAutoRestartNamed(targetName, myGen)
+    }
+    reconnectTimer = setTimeout(fire, delay)
+    reconnectTimer.unref?.()
+  }
+  async function runAutoRestartNamed(targetName, myGen) {
+    if (myGen !== recoveryGen) {
+      return
+    }
+    reconnecting = true
+    reconnectTarget = targetName
+    failure = undefined
+    state = `正在第 ${consecutiveRestarts} 次自动重连…`
+    notify()
+    const res = await exclusive(
+      () => namedFlow(targetName, { showQr: false, isAutoRestart: true }),
+      true,
+      { isAutoRestart: true }
+    )
+    if (myGen !== recoveryGen) {
+      return
+    }
+    if (!res?.error) {
+      reconnecting = false
+      reconnectTarget = null
+      failure = undefined
+      notify()
+      return
+    }
+    if (res.retryable && !res.login && !res.error.includes(signIn)) {
+      scheduleNamedReconnect(targetName, myGen, res.error)
+      return
+    }
+    clearWatchdogTimers()
+    recovering = false
+    consecutiveRestarts = 0
+    fail(res.error)
+    notify()
+  }
+  async function recoverNamed(targetName, myGen, reason, { session = null, statusText = reason } = {}) {
+    if (myGen !== recoveryGen) {
+      return
+    }
+    if (session) {
+      if (running !== session || !session.named || session.stopping || session.recovering) {
+        return
+      }
+      session.recovering = true
+      clearWatchdogTimers({ keepReconnect: true })
+    }
+    recovering = true
+    reconnecting = true
+    reconnectTarget = targetName
+    failure = undefined
+    state = statusText
+    if (session) {
+      notify()
+    }
+    try {
+      if (session) {
+        await stopAndWait(true)
+        if (myGen !== recoveryGen) {
+          return
+        }
+      }
+      const authError = await ensureCliSignedIn({ preserveState: true })
+      if (myGen !== recoveryGen) {
+        return
+      }
+      if (authError) {
+        if (authError.includes(signIn) || isPermanentOrSecurityError(authError)) {
+          clearWatchdogTimers()
+          recovering = false
+          consecutiveRestarts = 0
+          fail(authError)
+          notify()
+          return
+        }
+        recovering = false
+        scheduleNamedReconnect(targetName, myGen, authError)
+        return
+      }
+      recovering = false
+      scheduleNamedReconnect(targetName, myGen, reason)
+    } finally {
+      if (myGen === recoveryGen) {
+        recovering = false
+      }
+    }
+  }
   async function startHost(tunnelName = null, initialTunnelId = null, { verified = false } = {}) {
     if (running) {
       return status()
@@ -943,7 +1289,12 @@ export function controller(
       named: tunnelName,
       tunnelId: initialTunnelId,
       tokenExpiresAt: null,
-      verified
+      verified,
+      startedAt: 0,
+      wasReady: false,
+      zeroHostChecks: 0,
+      recovering: false,
+      sawAuthExpiry: false
     }
     session.started = new Promise((resolve) => {
       session.ready = resolve
@@ -955,7 +1306,9 @@ export function controller(
       session.resolveClosed = resolve
     })
     running = session
-    state = '正在开启远程连接…'
+    if (!reconnecting) {
+      state = '正在开启远程连接…'
+    }
     try {
       const { port } = localOffer(await read())
       if (running !== session) {
@@ -963,7 +1316,9 @@ export function controller(
         return status()
       }
       session.port = port
-      state = '正在开启远程连接…'
+      if (!reconnecting) {
+        state = '正在开启远程连接…'
+      }
       const child = (session.child = tunnelName ? launch(port, tunnelName) : launch(port))
       child.on('error', (error) => {
         if (running !== session || session.stopping || session.exited) {
@@ -994,7 +1349,7 @@ export function controller(
         session.exited = exitReason(code, signal)
         session.host = null
         session.tokenExpiresAt = null
-        if (!session.stopping && !failure) {
+        if (!session.stopping && !session.recovering && !failure) {
           state = `远程连接在${session.phase}中断（${session.exited}），正在检查原因…`
           session.closed = new Promise((resolve) => {
             session.finish = resolve
@@ -1010,12 +1365,36 @@ export function controller(
         for (const finish of flush) {
           finish()
         }
+        clearInterval(livenessTimer)
+        livenessTimer = null
+        clearTimeout(stableTimer)
+        stableTimer = null
         session.ready()
         session.readyTunnel()
         session.finish?.()
         running = undefined
         if (session.stopping) {
-          state = '未开启'
+          if (!session.recovering) {
+            state = '未开启'
+          }
+        } else if (session.recovering) {
+          // Recovery coroutine owns state transitions and restart scheduling.
+        } else if (session.named && session.wasReady && !busy) {
+          const fallback = session.hasOutput ? '有输出，但未识别错误类型' : '未收到有效输出'
+          const exitMsg = `远程连接在${session.phase}中断（${session.exited}）。${session.reason ?? `${fallback}，原因未知。`}`
+          if (session.reason?.includes(signIn) || session.sawAuthExpiry) {
+            clearWatchdogTimers()
+            consecutiveRestarts = 0
+            fail(session.reason?.includes(signIn) ? exitMsg : signIn)
+          } else if (isPermanentOrSecurityError(session.reason)) {
+            clearWatchdogTimers()
+            consecutiveRestarts = 0
+            fail(exitMsg)
+          } else {
+            void recoverNamed(session.named, recoveryGen, exitMsg, {
+              statusText: '连接已断开，正在检查登录状态…'
+            })
+          }
         } else {
           const fallback = session.hasOutput ? '有输出，但未识别错误类型' : '未收到有效输出'
           fail(
@@ -1046,6 +1425,9 @@ export function controller(
           if (/[^\p{C}\s\uFFFD]/u.test(text)) {
             session.hasOutput = true
             session.reason ??= hostDiagnostic(text)
+            if (isAuthExpiryOutput(text)) {
+              session.sawAuthExpiry = true
+            }
           }
           if (session.exited) {
             return
@@ -1058,15 +1440,34 @@ export function controller(
             }
           }
           if (session.host) {
+            if (
+              session.named &&
+              !session.stopping &&
+              !session.recovering &&
+              running === session &&
+              (isHostTokenRefreshFailure(text) || isAuthExpiryOutput(text))
+            ) {
+              const reason = isHostTokenRefreshFailure(text)
+                ? '通道令牌刷新失效（Unauthorized），正在自动重连…'
+                : '检测到登录或令牌失效，正在检查登录状态…'
+              void recoverNamed(session.named, recoveryGen, reason, { session })
+            }
             return
           }
           const host = tunnelHost(line, port)
           if (host) {
             clearTimeout(session.timer)
             session.host = host
+            session.wasReady = true
+            session.startedAt = Date.now()
+            session.zeroHostChecks = 0
             session.phase = '连接建立后'
             session.ready()
             state = runningState(session)
+            if (session.named) {
+              startStableResetTimer(session)
+              startLivenessLoop(session)
+            }
             notify()
           }
         }
@@ -1112,6 +1513,7 @@ export function controller(
     if (busy || running) {
       return status()
     }
+    cancelPendingReconnect({ resetCounter: true })
     failure = undefined
     return startHost()
   }
@@ -1136,9 +1538,12 @@ export function controller(
       return { error: '无法生成连接码，请检查本机配对状态和填写的账号 ID 格式。', transient: true }
     }
   }
-  async function exclusive(action, ownsHost = false) {
+  async function exclusive(action, ownsHost = false, { isAutoRestart = false, cancelsReconnect = false } = {}) {
     if (busy || running?.stopping || running?.exited) {
       return { error: '正在处理连接请求，请稍候。' }
+    }
+    if (cancelsReconnect && !isAutoRestart) {
+      cancelPendingReconnect({ resetCounter: true })
     }
     busy = true
     const initialSession = running
@@ -1158,6 +1563,21 @@ export function controller(
       if (result.transient && !failure) {
         return { error: result.error, login: false }
       }
+      if (isAutoRestart && (failure || result.error)) {
+        const errMsg = failure ?? result.error
+        if (ownsHost && running && running !== initialSession && before === epoch) {
+          stopSession(false, false)
+        }
+        const isLogin = errMsg.includes(signIn)
+        const retryable =
+          !isLogin && !result.nonRetryable && !isPermanentOrSecurityError(errMsg)
+        if (retryable) {
+          failure = undefined
+          return { error: errMsg, login: false, retryable: true }
+        }
+        fail(errMsg)
+        return { error: failure, login: isLogin, retryable: false }
+      }
       if (failure || result.error) {
         fail(result.error)
         if (ownsHost && running && running !== initialSession && before === epoch) {
@@ -1172,8 +1592,8 @@ export function controller(
       notify()
     }
   }
-  async function ensureCliSignedIn() {
-    if (!running?.host) {
+  async function ensureCliSignedIn({ preserveState = false } = {}) {
+    if (!running?.host && !preserveState) {
       state = '正在开启远程连接…'
     }
     if (run === cli) {
@@ -1365,7 +1785,110 @@ export function controller(
       return { error: '无法确认本机 Orca 配对，请检查本机权限后重试。' }
     }
   }
-  async function namedFlow(rawName, { showQr = true, stopAndSwitch = false } = {}) {
+  async function startFreshNamed(name, before, { isAutoRestart = false } = {}) {
+    const authError = await ensureCliSignedIn({ preserveState: isAutoRestart })
+    if (authError) {
+      return { error: authError }
+    }
+    if (epoch !== before || failure || running?.exited) {
+      return { error: '已取消' }
+    }
+    if (!isAutoRestart) {
+      state = '正在开启远程连接…'
+    }
+    const { port } = localOffer(await read())
+    if (epoch !== before || failure) {
+      return { error: '已取消' }
+    }
+    let verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: true })
+    if (epoch !== before || failure) {
+      return { error: '已取消' }
+    }
+    if (verified.error) {
+      return { error: verified.error }
+    }
+    if (verified.notFound) {
+      if (isAutoRestart) {
+        return {
+          error: '未找到该固定通道（可能已被外部删除），已停止自动重连。请重新点击「开启并生成连接码」。',
+          nonRetryable: true
+        }
+      }
+      let createRaw
+      try {
+        createRaw = await run(['create', name, '--expiration', '30d', '--json'])
+      } catch (error) {
+        return {
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '创建固定通道失败，原因未知，请检查通道名称与账号配额。'
+        }
+      }
+      try {
+        extractTunnelInfo(createRaw)
+      } catch {
+        return { error: '无法读取新建通道的结果，请尝试更新 Dev Tunnels 工具。' }
+      }
+      if (epoch !== before || failure) {
+        return { error: '已取消' }
+      }
+    }
+    const needsPostSetupVerify = !!(verified.notFound || verified.needsPortCreate)
+    if (needsPostSetupVerify) {
+      try {
+        await run(['port', 'create', name, '-p', port, '--protocol', 'http', '--json'])
+      } catch (error) {
+        return {
+          error:
+            diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
+            '为固定通道配置本地端口失败，原因未知，请检查 Dev Tunnels 版本与权限。'
+        }
+      }
+      if (epoch !== before || failure) {
+        return { error: '已取消' }
+      }
+      verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: false })
+      if (verified.error || verified.notFound) {
+        return {
+          error:
+            verified.error ??
+            '通道初始化后安全核验未通过，为安全起见拒绝启动。请重试或点击「重置通道」。'
+        }
+      }
+    }
+    if (epoch !== before || failure) {
+      return { error: '已取消' }
+    }
+    await startHost(name, resolveKnownTunnelId(verified.info), { verified: true })
+    return { ok: true }
+  }
+  async function waitForSessionReady(session) {
+    if (!session || session.stopping) {
+      return { error: '请检查本机 Orca 手机配对权限和端口。' }
+    }
+    await session.started
+    if (!session.host || running !== session) {
+      return { error: state }
+    }
+    if (!session.tunnelId) {
+      let waitTimer
+      await Promise.race([
+        session.tunnelReady,
+        new Promise((resolve) => {
+          waitTimer = setTimeout(resolve, 3000)
+        })
+      ])
+      clearTimeout(waitTimer)
+    }
+    if (!session.host || running !== session) {
+      return { error: state }
+    }
+    return { ok: true }
+  }
+  async function namedFlow(
+    rawName,
+    { showQr = true, stopAndSwitch = false, isAutoRestart = false } = {}
+  ) {
     let name
     try {
       name = validateTunnelName(rawName)
@@ -1404,94 +1927,16 @@ export function controller(
     let freshlyVerified = false
     try {
       if (!running) {
-        const authError = await ensureCliSignedIn()
-        if (authError) {
-          return { error: authError }
-        }
-        if (epoch !== before || failure || running?.exited) {
-          return { error: '已取消' }
-        }
-        state = '正在开启远程连接…'
-        const { port } = localOffer(await read())
-        if (epoch !== before || failure) {
-          return { error: '已取消' }
-        }
-        let verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: true })
-        if (epoch !== before || failure) {
-          return { error: '已取消' }
-        }
-        if (verified.error) {
-          return { error: verified.error }
-        }
-        if (verified.notFound) {
-          let createRaw
-          try {
-            createRaw = await run(['create', name, '--expiration', '30d', '--json'])
-          } catch (error) {
-            return {
-              error:
-                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '创建固定通道失败，原因未知，请检查通道名称与账号配额。'
-            }
-          }
-          try {
-            extractTunnelInfo(createRaw)
-          } catch {
-            return { error: '无法读取新建通道的结果，请尝试更新 Dev Tunnels 工具。' }
-          }
-          if (epoch !== before || failure) {
-            return { error: '已取消' }
-          }
-        }
-        const needsPostSetupVerify = !!(verified.notFound || verified.needsPortCreate)
-        if (needsPostSetupVerify) {
-          try {
-            await run(['port', 'create', name, '-p', port, '--protocol', 'http', '--json'])
-          } catch (error) {
-            return {
-              error:
-                diagnostic(`${error?.stderr ?? ''}\n${error?.stdout ?? ''}`) ??
-                '为固定通道配置本地端口失败，原因未知，请检查 Dev Tunnels 版本与权限。'
-            }
-          }
-          if (epoch !== before || failure) {
-            return { error: '已取消' }
-          }
-          verified = await inspectAndVerifyTunnel(name, port, { allowEmpty: false })
-          if (verified.error || verified.notFound) {
-            return {
-              error:
-                verified.error ??
-                '通道初始化后安全核验未通过，为安全起见拒绝启动。请重试或点击「重置通道」。'
-            }
-          }
-        }
-        if (epoch !== before || failure) {
-          return { error: '已取消' }
+        const started = await startFreshNamed(name, before, { isAutoRestart })
+        if (started.error) {
+          return started
         }
         freshlyVerified = true
-        await startHost(name, resolveKnownTunnelId(verified.info), { verified: true })
       }
-      const session = running
-      if (!session || session.stopping) {
-        return { error: '请检查本机 Orca 手机配对权限和端口。' }
-      }
-      await session.started
-      if (!session.host || running !== session) {
-        return { error: state }
-      }
-      if (!session.tunnelId) {
-        let waitTimer
-        await Promise.race([
-          session.tunnelReady,
-          new Promise((resolve) => {
-            waitTimer = setTimeout(resolve, 3000)
-          })
-        ])
-        clearTimeout(waitTimer)
-      }
-      if (!session.host || running !== session) {
-        return { error: state }
+      let session = running
+      const ready = await waitForSessionReady(session)
+      if (ready.error) {
+        return ready
       }
       if (!freshlyVerified) {
         const recheck = await inspectAndVerifyTunnel(name, session.port, { allowEmpty: false })
@@ -1504,7 +1949,30 @@ export function controller(
             error: recheck.error ?? '固定通道安全状态已变化，已停止连接，请重置通道后重试。'
           }
         }
-        session.verified = true
+        const hostConns = extractHostConnections(recheck.info)
+        const isZombie =
+          hostConns === 0 &&
+          session.startedAt > 0 &&
+          Date.now() - session.startedAt >= zombieGraceMs
+        if (isZombie) {
+          state = '检测到通道假死，正在自动重启…'
+          notify()
+          await stopAndWait(true)
+          if (epoch !== before || failure) {
+            return { error: '已取消' }
+          }
+          const restarted = await startFreshNamed(name, before, { isAutoRestart: false })
+          if (restarted.error) {
+            return restarted
+          }
+          session = running
+          const readyAfterHeal = await waitForSessionReady(session)
+          if (readyAfterHeal.error) {
+            return readyAfterHeal
+          }
+        } else {
+          session.verified = true
+        }
       }
       const host = session.host
       const cluster = host.split('.')[1]
@@ -1710,18 +2178,26 @@ export function controller(
     setPrimarySettings,
     reloadPrimarySettings,
     code: (config) => exclusive(() => code(config)),
-    connect: (input) => exclusive(() => connect(input), true),
+    connect: (input) => exclusive(() => connect(input), true, { cancelsReconnect: true }),
     startNamed: (input) =>
-      exclusive(() => {
-        const opts = parseNamedInput(input, false)
-        return namedFlow(opts.name, { showQr: false, stopAndSwitch: opts.stopAndSwitch })
-      }, true),
+      exclusive(
+        () => {
+          const opts = parseNamedInput(input, false)
+          return namedFlow(opts.name, { showQr: false, stopAndSwitch: opts.stopAndSwitch })
+        },
+        true,
+        { cancelsReconnect: true }
+      ),
     connectNamed: (input) =>
-      exclusive(() => {
-        const opts = parseNamedInput(input, true)
-        return namedFlow(opts.name, { showQr: opts.showQr, stopAndSwitch: opts.stopAndSwitch })
-      }, true),
-    resetNamed: (input) => exclusive(() => resetNamed(input), false),
+      exclusive(
+        () => {
+          const opts = parseNamedInput(input, true)
+          return namedFlow(opts.name, { showQr: opts.showQr, stopAndSwitch: opts.stopAndSwitch })
+        },
+        true,
+        { cancelsReconnect: true }
+      ),
+    resetNamed: (input) => exclusive(() => resetNamed(input), false, { cancelsReconnect: true }),
     devices,
     revokeDevice,
     login: () => exclusive(login)
@@ -1751,7 +2227,9 @@ export function statusBarSummary(primaryStatus, customSummary) {
   const totalRunning = primaryRunning + customRunning
   const hasError = pKind === 'error' || (customSummary?.error ?? 0) > 0
   const needsLogin = pKind === 'auth_required' || (customSummary?.loginRequired ?? 0) > 0
-  const reconnecting = (customSummary?.reconnecting ?? 0) > 0
+  const primaryReconnecting = pKind === 'reconnecting'
+  const customReconnecting = (customSummary?.reconnecting ?? 0) > 0
+  const reconnecting = primaryReconnecting || customReconnecting
   const starting = pKind === 'starting' || (customSummary?.starting ?? 0) > 0
 
   if (hasError) {
@@ -1771,11 +2249,17 @@ export function statusBarSummary(primaryStatus, customSummary) {
     }
   }
   if (reconnecting) {
+    const tooltip =
+      primaryReconnecting && customReconnecting
+        ? '手机远程连接与附加通道正在自动重连，点击查看进度'
+        : primaryReconnecting
+          ? '手机远程连接正在自动重连，点击查看进度'
+          : '附加通道正在自动重连，点击查看进度'
     return {
       id: 'tunnel',
       text: 'Dev Tunnel · 重连中',
       tone: 'warning',
-      tooltip: '附加通道正在自动重连，点击查看进度'
+      tooltip
     }
   }
   if (totalRunning > 0) {
@@ -1825,7 +2309,7 @@ export async function runAutoStart({
 
   if (primarySettings?.autoStart === true && primaryTunnel) {
     const st = primaryTunnel.status?.() ?? {}
-    if (!st.active && !st.busy) {
+    if (!st.active && !st.busy && st.statusKind !== 'reconnecting') {
       const targetName =
         primarySettings.namedTunnel ||
         st.savedNamedTunnel ||

@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "ms-dev-tunnel",
   "name": "MS Dev Tunnel",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Windows 本机固定私有 Dev Tunnel（24 小时手机连接码）及附加本地服务通道管理",
   "engines": {
     "orca": ">=1.4.306"

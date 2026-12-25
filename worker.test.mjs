@@ -1979,7 +1979,7 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
         {
           portNumber: 6768,
           protocol: 'http',
-          portUri: 'https://1p925j18-6768.asse.devtunnels.ms/',
+          portUri: 'https://sample12-6768.asse.devtunnels.ms/',
           status: '0 client connections'
         }
       ],
@@ -2057,7 +2057,7 @@ test('devtunnel port show catches port-level ACLs omitted by devtunnel show and 
     async () => result(),
     () => {
       queueMicrotask(() => {
-        runningChild.stdout.emit('data', 'https://1p925j18-6768.asse.devtunnels.ms/\r\n')
+        runningChild.stdout.emit('data', 'https://sample12-6768.asse.devtunnels.ms/\r\n')
         runningChild.stdout.emit(
           'data',
           'Ready to accept connections for tunnel: orca-real-shape.asse\r\n'
@@ -3350,6 +3350,499 @@ test('runAutoStart and activate/deactivate orchestrate opt-in auto-start non-blo
   assert.match(signedOutUpdates.at(-1).text, /需登录/)
   await signedOutRt.deactivate()
 })
+
+test('connectNamed heals zombie named host (hostConnections === 0 past grace) before minting fresh QR', async () => {
+  const name = 'orca-zombie-refresh'
+  const fullId = `${name}.asse`
+  const namedHost = 'zomb1234-6768.asse.devtunnels.ms'
+  const freshJwt = token({ tunnelId: name, clusterId: 'asse' })
+  let hostConnections = 1
+  const launched = []
+  const cliOrder = []
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9800 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      cliOrder.push(args[0])
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(fullId, 6768, { hostConnections })
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      if (args[0] === 'token') return JSON.stringify({ token: freshJwt })
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 0, zombieGraceMs: 15 }
+  )
+
+  const initial = await tunnel.startNamed({ name })
+  assert.equal(launched.length, 1)
+  assert.equal(tunnel.status().statusKind, 'running')
+
+  // Simulate cloud relay drop past grace window while local process stays alive as zombie
+  hostConnections = 0
+  await new Promise((resolve) => setTimeout(resolve, 25))
+  cliOrder.length = 0
+
+  const refreshed = await tunnel.connectNamed({ name, showQr: true })
+  assert.equal(launched[0].killCalls, 1, 'zombie host must be killed before respawn')
+  assert.equal(launched.length, 2, 'fresh host must be spawned')
+  assert.notEqual(refreshed.sessionId, initial.sessionId, 'QR must bind to the newly healed session')
+  assert.ok(refreshed.bits && refreshed.size > 21)
+  assert.equal(refreshed.pairingCode, connectPayload(localOffer(result()), namedHost, freshJwt, fullId))
+  assert.equal(cliOrder.at(-1), 'token', 'token must only be minted after verification and respawn')
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().securityVerified, true)
+
+  tunnel.stop()
+})
+
+test('primary named tunnel periodic liveness detects two consecutive zero hostConnections, ignores transient single zero, and silently restarts without minting QR', async () => {
+  const name = 'orca-liveness-box'
+  const fullId = `${name}.asse`
+  const namedHost = 'live1234-6768.asse.devtunnels.ms'
+  const showSequence = [1, 0, 1, 0, 0, 1, 1, 1]
+  let showIdx = 0
+  const launched = []
+  let tokenCalls = 0
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9810 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'token') {
+        tokenCalls++
+        return JSON.stringify({ token: token({ tunnelId: name, clusterId: 'asse' }) })
+      }
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        const hostConnections =
+          showIdx < showSequence.length ? showSequence[showIdx++] : 1
+        return privateShow(fullId, 6768, { hostConnections })
+      }
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    {
+      livenessIntervalMs: 25,
+      zombieGraceMs: 0,
+      backoffMs: [20, 40],
+      stableResetMs: 5000,
+      maxConsecutiveRestarts: 3
+    }
+  )
+
+  await tunnel.startNamed({ name })
+  assert.equal(launched.length, 1)
+
+  // Wait past first two liveness ticks (0 then 1 -> transient zero must NOT restart)
+  await new Promise((resolve) => setTimeout(resolve, 65))
+  assert.equal(launched.length, 1, 'single transient zero hostConnections must not restart')
+
+  // Wait past next two consecutive zeros + 20ms backoff restart
+  await new Promise((resolve) => setTimeout(resolve, 140))
+  assert.equal(launched[0].killCalls, 1)
+  assert.equal(launched.length, 2, 'two consecutive zero checks must silently restart host')
+  assert.equal(tokenCalls, 0, 'auto-recovery must NEVER mint a QR or connect token')
+  assert.equal(tunnel.status().statusKind, 'running')
+  assert.equal(tunnel.status().consecutiveRestarts, 1)
+  assert.ok(tunnel.status().lastRecoveryAt)
+
+  tunnel.stop()
+})
+
+test('primary named tunnel auto-recovers on live Unauthorized token refresh output without hanging', async () => {
+  const name = 'orca-unauth-recover'
+  const fullId = `${name}.asse`
+  const namedHost = 'unau1234-6768.asse.devtunnels.ms'
+  const launched = []
+  let tokenCalls = 0
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9820 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'token') tokenCalls++
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(fullId, 6768, { hostConnections: 1 })
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    {
+      livenessIntervalMs: 0,
+      backoffMs: [20, 40],
+      stableResetMs: 50,
+      maxConsecutiveRestarts: 3
+    }
+  )
+
+  await tunnel.startNamed({ name })
+  assert.equal(launched.length, 1)
+
+  launched[0].stderr.emit(
+    'data',
+    'devtunnel: Error connecting host tunnel session: Not authorizedUnauthorized. Refreshed tunnel access token is not valid. Tunnel service response status code: Unauthorized\r\n'
+  )
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched[0].killCalls, 1)
+  assert.equal(launched.length, 2)
+  assert.equal(tokenCalls, 0)
+  assert.equal(tunnel.status().statusKind, 'running')
+
+  // After stableResetMs, consecutiveRestarts resets to 0
+  await new Promise((resolve) => setTimeout(resolve, 80))
+  assert.equal(tunnel.status().consecutiveRestarts, 0)
+
+  tunnel.stop()
+})
+
+test('primary named tunnel stops retrying and enters auth_required when login expires during recovery or liveness', async () => {
+  const name = 'orca-auth-expire'
+  const fullId = `${name}.asse`
+  const namedHost = 'auth1234-6768.asse.devtunnels.ms'
+  let signedIn = true
+  let livenessAuthErr = false
+  const launched = []
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9830 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') {
+        return signedIn ? 'Logged in as user@example.com using Microsoft.' : 'Not logged in.'
+      }
+      if (args[0] === 'show') {
+        if (livenessAuthErr) {
+          throw Object.assign(new Error('expired'), { stderr: 'AADSTS700082: refresh token expired' })
+        }
+        return privateShow(fullId, 6768, { hostConnections: 1 })
+      }
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 30, zombieGraceMs: 0, backoffMs: [20], maxConsecutiveRestarts: 3 }
+  )
+
+  // Case 1: Unauthorized on stderr when user show reports logged out -> auth_required, zero restarts
+  await tunnel.startNamed({ name })
+  assert.equal(launched.length, 1)
+  signedIn = false
+  launched[0].stderr.emit('data', 'Refreshed tunnel access token is not valid.\r\n')
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched.length, 1, 'must not respawn when signed out')
+  assert.equal(tunnel.status().statusKind, 'auth_required')
+  assert.equal(tunnel.status().login, true)
+
+  // Case 2: Liveness devtunnel show hits AADSTS auth expiry -> stops and sets auth_required with zero restarts
+  signedIn = true
+  await tunnel.startNamed({ name })
+  assert.equal(launched.length, 2)
+  livenessAuthErr = true
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched[1].killCalls, 1)
+  assert.equal(launched.length, 2, 'must not respawn on liveness auth expiry')
+  assert.equal(tunnel.status().statusKind, 'auth_required')
+  assert.equal(tunnel.status().login, true)
+
+  tunnel.stop()
+})
+
+test('primary named tunnel periodic liveness fails closed immediately on ACL/port tampering or external deletion and never auto-restarts', async () => {
+  const name = 'orca-tamper-watch'
+  const fullId = `${name}.asse`
+  const namedHost = 'tamp1234-6768.asse.devtunnels.ms'
+  let mode = 'safe'
+  const launched = []
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9840 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') {
+        if (mode === 'anon') {
+          return privateShow(fullId, 6768, {
+            accessControl: [{ type: 'Anonymous', scopes: ['connect'] }],
+            hostConnections: 1
+          })
+        }
+        if (mode === 'extra_port') {
+          return JSON.stringify({
+            tunnel: {
+              tunnelId: fullId,
+              accessControl: [],
+              hostConnections: 1,
+              ports: [
+                { portNumber: 6768, protocol: 'http' },
+                { portNumber: 9222, protocol: 'http' }
+              ]
+            }
+          })
+        }
+        if (mode === 'deleted') {
+          throw Object.assign(new Error('not found'), { stderr: 'Tunnel not found' })
+        }
+        return privateShow(fullId, 6768, { hostConnections: 1 })
+      }
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 25, zombieGraceMs: 0, backoffMs: [15], maxConsecutiveRestarts: 3 }
+  )
+
+  // 1. Anonymous ACL added externally -> immediate fail-closed stop, zero auto-restarts
+  await tunnel.startNamed({ name })
+  mode = 'anon'
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched[0].killCalls, 1)
+  assert.equal(launched.length, 1)
+  assert.equal(tunnel.status().statusKind, 'error')
+  assert.equal(tunnel.status().active, false)
+  assert.match(tunnel.status().state, /匿名访问/)
+
+  // 2. Extra port added externally -> immediate fail-closed stop, zero auto-restarts
+  mode = 'safe'
+  await tunnel.startNamed({ name })
+  mode = 'extra_port'
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched[1].killCalls, 1)
+  assert.equal(launched.length, 2)
+  assert.equal(tunnel.status().statusKind, 'error')
+  assert.match(tunnel.status().state, /9222/)
+
+  // 3. Tunnel deleted externally (404) -> stop and surface error without silently recreating
+  mode = 'safe'
+  await tunnel.startNamed({ name })
+  mode = 'deleted'
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched[2].killCalls, 1)
+  assert.equal(launched.length, 3)
+  assert.equal(tunnel.status().statusKind, 'error')
+  assert.match(tunnel.status().state, /已被外部删除/)
+
+  tunnel.stop()
+})
+
+test('primary named tunnel unexpected exit retries with backoff cap, supports stop/deactivate cancel, and manual startNamed bypasses backoff immediately', async () => {
+  const name = 'orca-exit-backoff'
+  const fullId = `${name}.asse`
+  const namedHost = 'back1234-6768.asse.devtunnels.ms'
+  const launched = []
+  let failOnSpawn = false
+
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9850 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        if (failOnSpawn) {
+          child.stderr.emit('data', 'transient network failure\r\n')
+          child.emit('close', 1, null)
+          return
+        }
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(fullId, 6768, { hostConnections: 1 })
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 0, backoffMs: [25, 40], maxConsecutiveRestarts: 2 }
+  )
+
+  // 1. Unexpected exit enters reconnecting, retries with backoff, and caps at maxConsecutiveRestarts=2
+  await tunnel.startNamed({ name })
+  assert.equal(launched.length, 1)
+  failOnSpawn = true
+  launched[0].emit('close', 1, null)
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(tunnel.status().statusKind, 'reconnecting')
+  assert.equal(tunnel.status().namedTunnel, name)
+  assert.equal(tunnel.status().busy, false)
+
+  // Wait for both retry attempts to exhaust cap
+  await new Promise((resolve) => setTimeout(resolve, 160))
+  assert.equal(launched.length, 3, 'initial + 2 auto-restarts then stop at cap')
+  assert.equal(tunnel.status().statusKind, 'error')
+  assert.match(tunnel.status().state, /连续自动重连 2 次/)
+
+  // 2. Manual stop() during pending reconnect timer cancels timer with zero late spawns
+  failOnSpawn = false
+  const slowBackoffTunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9860 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${namedHost}/\r\n`)
+        child.stdout.emit('data', `Ready to accept connections for tunnel: ${fullId}\r\n`)
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow(fullId, 6768, { hostConnections: 1 })
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow(fullId, 6768)
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 0, backoffMs: [150], maxConsecutiveRestarts: 3 }
+  )
+
+  await slowBackoffTunnel.startNamed({ name })
+  const countBeforeStop = launched.length
+  launched.at(-1).emit('close', 1, null)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(slowBackoffTunnel.status().statusKind, 'reconnecting')
+  slowBackoffTunnel.stop()
+  assert.equal(slowBackoffTunnel.status().statusKind, 'stopped')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(launched.length, countBeforeStop, 'stop() must cancel pending reconnect timer')
+
+  // 3. Manual startNamed during reconnecting backoff cancels backoff and starts immediately
+  await slowBackoffTunnel.startNamed({ name })
+  const countBeforeManual = launched.length
+  launched.at(-1).emit('close', 1, null)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(slowBackoffTunnel.status().statusKind, 'reconnecting')
+  const manualRes = await slowBackoffTunnel.startNamed({ name })
+  assert.equal(manualRes.namedTunnel, name)
+  assert.equal(slowBackoffTunnel.status().statusKind, 'running')
+  assert.equal(slowBackoffTunnel.status().consecutiveRestarts, 0)
+  assert.equal(launched.length, countBeforeManual + 1)
+  await new Promise((resolve) => setTimeout(resolve, 180))
+  assert.equal(launched.length, countBeforeManual + 1, 'old backoff timer must not spawn duplicate host')
+
+  // 4. deactivate() via plugin runtime cancels pending reconnect timer cleanly
+  const rt = createPluginRuntime({
+    tunnel: slowBackoffTunnel,
+    customTunnels: createCustomManager({
+      storePath: join(tmpdir(), `orca-noop-${Date.now()}.json`),
+      livenessIntervalMs: 0
+    }),
+    syncIntervalMs: 0
+  })
+  rt.activate({ panels: { handle() {} }, host: { call: async () => {} } })
+  const countBeforeDeactivate = launched.length
+  launched.at(-1).emit('close', 1, null)
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(slowBackoffTunnel.status().statusKind, 'reconnecting')
+  await rt.deactivate()
+  assert.equal(slowBackoffTunnel.status().statusKind, 'stopped')
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(launched.length, countBeforeDeactivate, 'deactivate() must cancel pending reconnect timer')
+})
+
+test('ephemeral tunnel unexpected exit does NOT auto-restart', async () => {
+  const launched = []
+  const tunnel = controller(
+    async () => result(),
+    () => {
+      const child = makeFakeChild(9880 + launched.length)
+      launched.push(child)
+      queueMicrotask(() => {
+        child.stdout.emit('data', `Hosting port 6768 at https://${host}/\r\n`)
+        child.stdout.emit('data', 'Ready to accept connections for tunnel: sample.use\r\n')
+      })
+      return child
+    },
+    async (args) => {
+      if (args[0] === 'user') return 'Logged in as user@example.com using Microsoft.'
+      if (args[0] === 'show') return privateShow('sample.use', 6768, { hostConnections: 1 })
+      if (args[0] === 'port' && args[1] === 'show') return privatePortShow('sample.use', 6768)
+      if (args[0] === 'token') return JSON.stringify({ token: token() })
+      throw new Error(`Unexpected CLI: ${args.join(' ')}`)
+    },
+    undefined,
+    undefined,
+    { livenessIntervalMs: 25, zombieGraceMs: 0, backoffMs: [15], maxConsecutiveRestarts: 3 }
+  )
+
+  const conn = await tunnel.connect()
+  assert.ok(conn.bits)
+  assert.equal(launched.length, 1)
+  launched[0].emit('close', 1, null)
+  await new Promise((resolve) => setTimeout(resolve, 90))
+  assert.equal(launched.length, 1, 'ephemeral tunnel must never auto-restart')
+  assert.equal(tunnel.status().statusKind, 'error')
+  assert.equal(tunnel.status().active, false)
+})
+
+test('statusBarSummary reports warning Dev Tunnel · 重连中 when primary statusKind is reconnecting', () => {
+  const primaryOnly = statusBarSummary(
+    { statusKind: 'reconnecting' },
+    { running: 0, reconnecting: 0, error: 0, loginRequired: 0 }
+  )
+  assert.equal(primaryOnly.tone, 'warning')
+  assert.equal(primaryOnly.text, 'Dev Tunnel · 重连中')
+  assert.match(primaryOnly.tooltip, /手机远程连接/)
+
+  const bothReconnecting = statusBarSummary(
+    { statusKind: 'reconnecting' },
+    { running: 0, reconnecting: 1, error: 0, loginRequired: 0 }
+  )
+  assert.equal(bothReconnecting.tone, 'warning')
+  assert.equal(bothReconnecting.text, 'Dev Tunnel · 重连中')
+  assert.match(bothReconnecting.tooltip, /手机远程连接与附加通道/)
+})
+
 
 
 
